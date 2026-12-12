@@ -1,0 +1,6 @@
+{
+  "name": "ARGOS",
+  "description": "Polar Sea-Ice Intelligence, Sentinel-1 SAR Iceberg Detection, and Autonomous Antarctic Ship Routing Platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
