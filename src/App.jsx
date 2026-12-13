@@ -39,11 +39,176 @@ import {
   getAdaptiveH3Resolution,
   buildAdaptiveH3Grid,
 } from "./polarRiskAndH3.js";
+import {
+  getCanvasRenderProfile,
+  simplifyPolyline2D,
+  simplifyPolygonRing2D,
+  simplifyGeoJsonIceShelves,
+  getZoomSimplificationBucket,
+} from "./lib/canvasPerfOptimizer";
 
 const EPSG_3412 =
   "+proj=stere +lat_0=-90 +lat_ts=-70 +lon_0=0 +x_0=0 +y_0=0 +a=6378273 +b=6356889.449 +units=m +no_defs";
 proj4.defs("EPSG:3412", EPSG_3412);
 register(proj4);
+
+// Cached module-level OpenLayers Style singletons (eliminates per-frame GC churn on mobile canvas pan/zoom)
+const LAND_GEOJSON_FORMAT = new GeoJSON({
+  dataProjection: "EPSG:3412",
+  featureProjection: "EPSG:3412",
+});
+const ICE_SHELF_POLY_STYLE = new Style({
+  fill: new Fill({ color: "rgba(56, 189, 248, 0.16)" }),
+  stroke: new Stroke({
+    color: "rgba(125, 211, 252, 0.65)",
+    width: 1.4,
+    lineDash: [5, 3],
+  }),
+});
+const LAND_POLY_STYLE = new Style({
+  fill: new Fill({ color: "rgba(17, 24, 39, 0.96)" }),
+  stroke: new Stroke({ color: "rgba(148, 163, 184, 0.65)", width: 1.4 }),
+});
+const landLayerStyleFn = (feature) =>
+  feature.get("kind") === "iceshelf" ? ICE_SHELF_POLY_STYLE : LAND_POLY_STYLE;
+
+const ICE_EDGE_D0_STYLE = new Style({
+  stroke: new Stroke({
+    color: "rgba(226, 232, 240, 0.55)",
+    width: 1.4,
+    lineDash: [3, 4],
+  }),
+});
+const ICE_EDGE_PRED_STYLE = new Style({
+  stroke: new Stroke({
+    color: "rgba(56, 189, 248, 0.92)",
+    width: 2.0,
+    lineDash: [8, 4],
+  }),
+});
+const HEAVY_PACK_PRED_STYLE = new Style({
+  stroke: new Stroke({
+    color: "rgba(244, 63, 94, 0.88)",
+    width: 2.2,
+    lineDash: [6, 3],
+  }),
+});
+const DRIFT_VEC_EXPAND_STYLE = new Style({
+  stroke: new Stroke({ color: "rgba(251, 191, 36, 0.72)", width: 1.35 }),
+});
+const DRIFT_VEC_RECEDE_STYLE = new Style({
+  stroke: new Stroke({ color: "rgba(125, 211, 252, 0.68)", width: 1.35 }),
+});
+const DEVIATION_POLY_STYLE = new Style({
+  fill: new Fill({ color: "rgba(6, 182, 212, 0.10)" }),
+  stroke: new Stroke({
+    color: "rgba(34, 211, 238, 0.28)",
+    width: 1.0,
+    lineDash: [4, 4],
+  }),
+});
+const HAZARD_POLY_STYLE = new Style({
+  fill: new Fill({ color: "rgba(244, 63, 94, 0.22)" }),
+  stroke: new Stroke({
+    color: "rgba(251, 113, 133, 0.90)",
+    width: 1.8,
+    lineDash: [6, 3],
+  }),
+});
+const CLIMATOLOGY_LINE_STYLE = new Style({
+  stroke: new Stroke({
+    color: "rgba(148, 163, 184, 0.82)",
+    width: 2.25,
+    lineDash: [7, 5],
+  }),
+});
+const HAZARD_LINE_STYLE = new Style({
+  stroke: new Stroke({ color: "rgba(244, 63, 94, 0.95)", width: 4.2 }),
+});
+const ROUTE_HALO_STYLE = new Style({
+  stroke: new Stroke({ color: "rgba(6, 182, 212, 0.22)", width: 9.5 }),
+});
+const ROUTE_OPTIMAL_STYLE = new Style({
+  stroke: new Stroke({ color: "#22d3ee", width: 3.4 }),
+});
+const ROUTE_WAKE_STYLE = new Style({
+  stroke: new Stroke({
+    color: "rgba(16, 185, 129, 0.88)",
+    width: 2.8,
+    lineDash: [4, 3],
+  }),
+});
+const COURSE_VEC_STYLE = new Style({
+  stroke: new Stroke({
+    color: "rgba(251, 191, 36, 0.85)",
+    width: 1.9,
+    lineDash: [4, 3],
+  }),
+});
+const COURSE_HEAD_STYLE = new Style({
+  stroke: new Stroke({ color: "#fbbf24", width: 2.2 }),
+});
+const RADAR_RING_STYLE = new Style({
+  fill: new Fill({ color: "rgba(163, 230, 53, 0.14)" }),
+  stroke: new Stroke({
+    color: "rgba(163, 230, 53, 0.88)",
+    width: 2.0,
+    lineDash: [5, 4],
+  }),
+});
+const CROSSHAIR_TICK_STYLE = new Style({
+  stroke: new Stroke({ color: "#bef264", width: 2.6 }),
+});
+const SHIP_LEADER_STYLE = new Style({
+  stroke: new Stroke({ color: "#a3e635", width: 2.8, lineDash: [6, 3] }),
+});
+const SHIP_WAKE_V_STYLE = new Style({
+  stroke: new Stroke({
+    color: "rgba(34, 211, 238, 0.72)",
+    width: 2.2,
+    lineDash: [5, 3],
+  }),
+});
+const SHIP_HULL_STYLE = new Style({
+  fill: new Fill({ color: "#a3e635" }),
+  stroke: new Stroke({ color: "#ecfccb", width: 3.0 }),
+});
+const ELLIPSE_STYLE_90 = new Style({
+  fill: new Fill({ color: "rgba(245, 158, 11, 0.14)" }),
+  stroke: new Stroke({ color: "#f59e0b", width: 1.8, lineDash: [5, 4] }),
+});
+const ELLIPSE_STYLE_75 = new Style({
+  fill: new Fill({ color: "rgba(56, 189, 248, 0.18)" }),
+  stroke: new Stroke({ color: "#38bdf8", width: 1.3 }),
+});
+const ELLIPSE_STYLE_50 = new Style({
+  fill: new Fill({ color: "rgba(52, 211, 153, 0.24)" }),
+  stroke: new Stroke({ color: "#34d399", width: 1.3 }),
+});
+const MEAN_TRACK_STYLE = new Style({
+  stroke: new Stroke({ color: "#22d3ee", width: 2.8 }),
+});
+const WEEK8_V2_ROUTE_STYLE = new Style({
+  stroke: new Stroke({ color: "#38bdf8", width: 3.4 }),
+});
+const WEEK8_NOGO_STYLE = new Style({
+  fill: new Fill({ color: "rgba(239, 68, 68, 0.24)" }),
+  stroke: new Stroke({ color: "#ef4444", width: 2, lineDash: [5, 4] }),
+});
+const WEEK3_BUFFER_STYLE = new Style({
+  fill: new Fill({ color: "rgba(239, 68, 68, 0.14)" }),
+  stroke: new Stroke({
+    color: "rgba(248, 113, 113, 0.78)",
+    width: 1.4,
+    lineDash: [4, 4],
+  }),
+});
+const PULSE_CHEVRON_STYLE = new Style({
+  stroke: new Stroke({
+    color: "rgba(165, 243, 252, 0.95)",
+    width: 2.5,
+  }),
+});
 
 function FeatureMapCanvas({ gridPack, landPack, mode = "error", title, subtitle }) {
   const canvasRef = useRef(null);
@@ -387,13 +552,20 @@ export default function App() {
   const [autoFollowShip, setAutoFollowShip] = useState(false);
   const [showShipBridge, setShowShipBridge] = useState(false);
   const [showPipelineBar, setShowPipelineBar] = useState(false);
-  const [showHazardNotification, setShowHazardNotification] = useState(true);
+  const [showHazardNotification, setShowHazardNotification] = useState(
+    () => (typeof window !== "undefined" ? window.innerWidth > 768 : true)
+  );
   const [activeHazardIdx, setActiveHazardIdx] = useState(0);
 
   // Collapsible Left & Right Side Panels + Interactive Landing Page state
-  const [leftPanelOpen, setLeftPanelOpen] = useState(true);
-  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [leftPanelOpen, setLeftPanelOpen] = useState(
+    () => (typeof window !== "undefined" ? window.innerWidth > 768 : true)
+  );
+  const [rightPanelOpen, setRightPanelOpen] = useState(
+    () => (typeof window !== "undefined" ? window.innerWidth > 768 : true)
+  );
   const [showLanding, setShowLanding] = useState(true);
+  const activeShipPulseRef = useRef({ idx: 0, telemetry: null });
 
   // 3D Globe / Map, Satellite/Terrain Basemap, Legend, Search & Destination State
   const [viewMode, setViewMode] = useState("3d"); // "3d" | "2d"
@@ -459,6 +631,36 @@ export default function App() {
   };
   const [errorMsg, setErrorMsg] = useState(null);
 
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280
+  );
+  useEffect(() => {
+    let timer = null;
+    const onResize = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        setViewportWidth(window.innerWidth);
+      }, 140);
+    };
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("resize", onResize);
+    };
+  }, []);
+
+  const zoomBucket2d = useMemo(() => getZoomSimplificationBucket(zoom2d), [zoom2d]);
+  const canvasProfile2d = useMemo(
+    () =>
+      getCanvasRenderProfile({
+        viewportWidth,
+        devicePixelRatio:
+          typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+        zoom2d: zoomBucket2d,
+      }),
+    [viewportWidth, zoomBucket2d]
+  );
+
   const mapContainerRef = useRef(null);
   const map3DRef = useRef(null);
   const probeTextRef = useRef(null);
@@ -467,10 +669,14 @@ export default function App() {
   const handlePickDestinationRef = useRef(null);
   const rasterLayerRef = useRef(null);
   const landLayerRef = useRef(null);
+  const landSourceRef = useRef(new VectorSource());
+  const rawLandGeoJsonRef = useRef(null);
+  const [landGeoJsonReady, setLandGeoJsonReady] = useState(false);
   const graticuleSourceRef = useRef(new VectorSource());
   const h3SourceRef = useRef(new VectorSource());
   const iceDynamicsSourceRef = useRef(new VectorSource());
   const routeSourceRef = useRef(new VectorSource());
+  const shipSourceRef = useRef(new VectorSource());
   const pulseSourceRef = useRef(new VectorSource());
   const icebergSourceRef = useRef(new VectorSource());
   const week2SourceRef = useRef(new VectorSource());
@@ -545,69 +751,76 @@ export default function App() {
     });
     rasterLayerRef.current = rasterLayer;
 
-    const landSource = new VectorSource({
-      url: "/api/land.geojson",
-      format: new GeoJSON({
-        dataProjection: "EPSG:3412",
-        featureProjection: "EPSG:3412",
-      }),
+    const initProfile = getCanvasRenderProfile({
+      viewportWidth:
+        typeof window !== "undefined" ? window.innerWidth : 1280,
+      devicePixelRatio:
+        typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+      zoom2d: 2.5,
     });
+    const vecOpts = {
+      updateWhileAnimating: initProfile.olUpdateWhileInteracting,
+      updateWhileInteracting: initProfile.olUpdateWhileInteracting,
+      renderBuffer: initProfile.olRenderBuffer,
+    };
+
     const landLayer = new VectorLayer({
-      source: landSource,
-      style: (feature) => {
-        const kind = feature.get("kind");
-        if (kind === "iceshelf") {
-          return new Style({
-            fill: new Fill({ color: "rgba(56, 189, 248, 0.16)" }),
-            stroke: new Stroke({
-              color: "rgba(125, 211, 252, 0.65)",
-              width: 1.4,
-              lineDash: [5, 3],
-            }),
-          });
-        }
-        return new Style({
-          fill: new Fill({ color: "rgba(17, 24, 39, 0.96)" }),
-          stroke: new Stroke({ color: "rgba(148, 163, 184, 0.65)", width: 1.4 }),
-        });
-      },
+      source: landSourceRef.current,
+      style: landLayerStyleFn,
+      ...vecOpts,
     });
     landLayerRef.current = landLayer;
 
     const graticuleLayer = new VectorLayer({
       source: graticuleSourceRef.current,
+      ...vecOpts,
     });
 
     const h3Layer = new VectorLayer({
       source: h3SourceRef.current,
+      ...vecOpts,
     });
 
     const iceDynamicsLayer = new VectorLayer({
       source: iceDynamicsSourceRef.current,
+      ...vecOpts,
     });
 
     const icebergLayer = new VectorLayer({
       source: icebergSourceRef.current,
+      ...vecOpts,
     });
 
     const week2Layer = new VectorLayer({
       source: week2SourceRef.current,
+      ...vecOpts,
     });
 
     const week3RouteLayer = new VectorLayer({
       source: week3RouteSourceRef.current,
+      ...vecOpts,
     });
 
     const routeLayer = new VectorLayer({
       source: routeSourceRef.current,
+      ...vecOpts,
+    });
+
+    const shipLayer = new VectorLayer({
+      source: shipSourceRef.current,
+      updateWhileAnimating: true,
+      updateWhileInteracting: true,
+      renderBuffer: initProfile.olRenderBuffer,
     });
 
     const pulseLayer = new VectorLayer({
       source: pulseSourceRef.current,
+      ...vecOpts,
     });
 
     const stationLayer = new VectorLayer({
       source: stationSourceRef.current,
+      ...vecOpts,
     });
 
     const center = [
@@ -617,6 +830,7 @@ export default function App() {
 
     const map = new Map({
       target: mapContainerRef.current,
+      pixelRatio: initProfile.pixelRatio,
       layers: [
         rasterLayer,
         landLayer,
@@ -627,6 +841,7 @@ export default function App() {
         week2Layer,
         week3RouteLayer,
         routeLayer,
+        shipLayer,
         pulseLayer,
         stationLayer,
       ],
@@ -643,6 +858,19 @@ export default function App() {
     });
 
     map.getView().fit(extent, { padding: [20, 20, 20, 20] });
+
+    // Fetch raw Antarctic landmass & ice-shelf GeoJSON once for viewport-adaptive RDP simplification
+    if (!rawLandGeoJsonRef.current) {
+      fetch(apiUrl("/api/land.geojson"))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((gj) => {
+          if (gj?.features) {
+            rawLandGeoJsonRef.current = gj;
+            setLandGeoJsonReady(true);
+          }
+        })
+        .catch(() => {});
+    }
 
     map.getView().on("change:resolution", () => {
       const z = map.getView().getZoom();
@@ -734,15 +962,27 @@ export default function App() {
     mapRef.current = map;
   }, [scenario]);
 
-  // Keep OpenLayers 2D map sized properly when toggling between 3D and 2D or hiding/showing side panels
+  // Keep OpenLayers 2D map sized properly and fit extent once container has non-zero dimensions
+  const hasFitted2dRef = useRef(false);
   useEffect(() => {
-    if (mapRef.current) {
-      const t = setTimeout(() => {
-        mapRef.current?.updateSize();
-      }, 60);
-      return () => clearTimeout(t);
-    }
-  }, [viewMode, leftPanelOpen, rightPanelOpen, showLanding]);
+    if (!mapRef.current || viewMode !== "2d" || showLanding) return;
+    const t = setTimeout(() => {
+      const map = mapRef.current;
+      if (!map) return;
+      map.updateSize();
+      const size = map.getSize();
+      if (size && size[0] > 40 && size[1] > 40 && scenario?.extent) {
+        if (!hasFitted2dRef.current) {
+          hasFitted2dRef.current = true;
+          map.getView().fit(scenario.extent, {
+            padding: window.innerWidth <= 768 ? [12, 12, 12, 12] : [20, 20, 20, 20],
+            duration: 0,
+          });
+        }
+      }
+    }, 60);
+    return () => clearTimeout(t);
+  }, [viewMode, leftPanelOpen, rightPanelOpen, showLanding, scenario, viewportWidth]);
 
   // 2b. Render Real-World Polar Stereographic Graticule (Lat/Lon Grid) & Geographic Landmarks
   useEffect(() => {
@@ -1383,44 +1623,41 @@ export default function App() {
     const contourObj = forecast.ice_contours[leadIdx] || forecast.ice_contours[4];
     if (!contourObj) return;
 
+    const contourTolM = canvasProfile2d.polylineToleranceM;
+    const contourMaxPts = canvasProfile2d.isMobile ? 96 : 240;
+
     if (showIceContours) {
       // 1. Observed D0 15% Ice-Edge Reference Contour
       if (contourObj.edge15_d0?.length > 2) {
-        const d0EdgeFeat = new Feature({
-          geometry: new LineString(contourObj.edge15_d0),
-        });
-        d0EdgeFeat.setStyle(
-          new Style({
-            stroke: new Stroke({
-              color: "rgba(226, 232, 240, 0.55)",
-              width: 1.4,
-              lineDash: [3, 4],
-            }),
-          })
+        const d0Simplified = simplifyPolyline2D(
+          contourObj.edge15_d0,
+          contourTolM,
+          contourMaxPts
         );
+        const d0EdgeFeat = new Feature({
+          geometry: new LineString(d0Simplified),
+        });
+        d0EdgeFeat.setStyle(ICE_EDGE_D0_STYLE);
         src.addFeature(d0EdgeFeat);
       }
 
       // 2. U-Net Predicted 15% Navigable Ice-Edge Contour at Lead +kd
       if (contourObj.edge15_pred?.length > 2) {
-        const predEdgeFeat = new Feature({
-          geometry: new LineString(contourObj.edge15_pred),
-        });
-        predEdgeFeat.setStyle(
-          new Style({
-            stroke: new Stroke({
-              color: "rgba(56, 189, 248, 0.92)",
-              width: 2.0,
-              lineDash: [8, 4],
-            }),
-          })
+        const predSimplified = simplifyPolyline2D(
+          contourObj.edge15_pred,
+          contourTolM,
+          contourMaxPts
         );
+        const predEdgeFeat = new Feature({
+          geometry: new LineString(predSimplified),
+        });
+        predEdgeFeat.setStyle(ICE_EDGE_PRED_STYLE);
         src.addFeature(predEdgeFeat);
 
-        const midIdx = Math.floor(contourObj.edge15_pred.length * 0.35);
-        if (contourObj.edge15_pred[midIdx]) {
+        const midIdx = Math.floor(predSimplified.length * 0.35);
+        if (predSimplified[midIdx]) {
           const lblFeat = new Feature({
-            geometry: new Point(contourObj.edge15_pred[midIdx]),
+            geometry: new Point(predSimplified[midIdx]),
           });
           lblFeat.setStyle(
             new Style({
@@ -1439,18 +1676,15 @@ export default function App() {
 
       // 3. U-Net Predicted 40% Heavy Pack-Ice Hazard Boundary at Lead +kd
       if (contourObj.heavy40_pred?.length > 2) {
-        const heavyFeat = new Feature({
-          geometry: new LineString(contourObj.heavy40_pred),
-        });
-        heavyFeat.setStyle(
-          new Style({
-            stroke: new Stroke({
-              color: "rgba(244, 63, 94, 0.88)",
-              width: 2.2,
-              lineDash: [6, 3],
-            }),
-          })
+        const heavySimplified = simplifyPolyline2D(
+          contourObj.heavy40_pred,
+          contourTolM,
+          contourMaxPts
         );
+        const heavyFeat = new Feature({
+          geometry: new LineString(heavySimplified),
+        });
+        heavyFeat.setStyle(HEAVY_PACK_PRED_STYLE);
         src.addFeature(heavyFeat);
 
         const hIdx = Math.floor(contourObj.heavy40_pred.length * 0.62);
@@ -1504,17 +1738,8 @@ export default function App() {
           ]),
         });
 
-        const isExpanding = vec.deltaSic > 0.03;
-        const vecColor = isExpanding
-          ? "rgba(251, 191, 36, 0.72)"
-          : "rgba(125, 211, 252, 0.68)";
-
-        const vStyle = new Style({
-          stroke: new Stroke({
-            color: vecColor,
-            width: 1.35,
-          }),
-        });
+        const vStyle =
+          vec.deltaSic > 0.03 ? DRIFT_VEC_EXPAND_STYLE : DRIFT_VEC_RECEDE_STYLE;
         shaftFeat.setStyle(vStyle);
         headFeat.setStyle(vStyle);
         src.addFeature(shaftFeat);
@@ -1577,7 +1802,34 @@ export default function App() {
     showIceVectors,
     showWeatherFigures,
     weatherOverlays,
+    canvasProfile2d,
   ]);
+
+  // 6c. Viewport- and Zoom-Adaptive Ice Shelf & Coastline Polygon Simplification for 2D Canvas
+  useEffect(() => {
+    const raw = rawLandGeoJsonRef.current;
+    if (!raw || !landGeoJsonReady) return;
+    const { featureCollection, stats } = simplifyGeoJsonIceShelves(
+      raw,
+      canvasProfile2d.iceShelfToleranceM
+    );
+    const features = LAND_GEOJSON_FORMAT.readFeatures(featureCollection);
+    const src = landSourceRef.current;
+    src.clear(true);
+    src.addFeatures(features);
+    if (typeof window !== "undefined") {
+      window.__ARGOS_PERF__ = {
+        ...(window.__ARGOS_PERF__ || {}),
+        olViewportTier: canvasProfile2d.tier,
+        olPixelRatio: canvasProfile2d.pixelRatio,
+        olIceShelfToleranceM: canvasProfile2d.iceShelfToleranceM,
+        olIceShelfFeatures: stats.iceShelfFeatures,
+        olIceShelfVerticesRaw: stats.originalVertices,
+        olIceShelfVerticesSimplified: stats.simplifiedVertices,
+        olIceShelfReductionPct: stats.reductionPct,
+      };
+    }
+  }, [landGeoJsonReady, canvasProfile2d]);
 
   // 7. Update Real-World Antarctic Research Stations & Waypoint Gates Layer
   useEffect(() => {
@@ -2132,36 +2384,40 @@ export default function App() {
     }
   }, [autoFollowShip, activeShipTelemetry, viewMode]);
 
-  // 8. Update Calculated Ship Avoidance Path, Dynamic Course Corrections, High-Risk Ice Exclusion Zones & Ship Marker
+  // 8. Static Calculated Ship Avoidance Path, Dynamic Course Corrections & High-Risk Ice Exclusion Zones
+  // Decoupled from high-frequency ship sailing telemetry so waypoint polylines are never rebuilt per animation tick.
   useEffect(() => {
     const src = routeSourceRef.current;
-    src.clear();
+    src.clear(true);
     if (!routeData || !showRoutes) return;
+
+    const polyTolM = canvasProfile2d.polylineToleranceM;
+    const polyMaxPts = canvasProfile2d.isMobile ? 72 : 220;
+    let rawPolyVertices = 0;
+    let simplifiedPolyVertices = 0;
+    const simplifyRoute = (pts) => {
+      if (!pts || pts.length <= 2) return pts || [];
+      rawPolyVertices += pts.length;
+      const out = simplifyPolyline2D(pts, polyTolM, polyMaxPts);
+      simplifiedPolyVertices += out.length;
+      return out;
+    };
 
     const stXy = routeData.static?.xy;
     const stMetrics = routeData.static?.metrics;
     const fcXy = routeData.forecast_aware?.xy;
     const fcMetrics = routeData.forecast_aware?.metrics;
-    const fcTelemetry = fcMetrics?.telemetry || [];
     const courseCorrections = routeData.course_corrections || [];
     const hazardZones = routeData.projected_hazard_zones || [];
     const deviationPoly = routeData.deviation_polygon;
 
     // 0. Avoidance Deviation Envelope (shaded region between naive path and optimal path)
     if (showCourseCorrections && deviationPoly && deviationPoly.length > 4) {
+      const envRing = simplifyPolygonRing2D(deviationPoly, polyTolM);
       const envFeat = new Feature({
-        geometry: new Polygon([deviationPoly]),
+        geometry: new Polygon([envRing]),
       });
-      envFeat.setStyle(
-        new Style({
-          fill: new Fill({ color: "rgba(6, 182, 212, 0.10)" }),
-          stroke: new Stroke({
-            color: "rgba(34, 211, 238, 0.28)",
-            width: 1.0,
-            lineDash: [4, 4],
-          }),
-        })
-      );
+      envFeat.setStyle(DEVIATION_POLY_STYLE);
       src.addFeature(envFeat);
     }
 
@@ -2191,19 +2447,10 @@ export default function App() {
           ],
         };
         const hzPolyFeat = new Feature({
-          geometry: new Polygon([hz.polygon_xy]),
+          geometry: new Polygon([simplifyPolygonRing2D(hz.polygon_xy, polyTolM)]),
           inspect: hzInspect,
         });
-        hzPolyFeat.setStyle(
-          new Style({
-            fill: new Fill({ color: "rgba(244, 63, 94, 0.22)" }),
-            stroke: new Stroke({
-              color: "rgba(251, 113, 133, 0.90)",
-              width: 1.8,
-              lineDash: [6, 3],
-            }),
-          })
-        );
+        hzPolyFeat.setStyle(HAZARD_POLY_STYLE);
         src.addFeature(hzPolyFeat);
 
         const hzLblFeat = new Feature({
@@ -2226,8 +2473,9 @@ export default function App() {
 
     // A. Naive Static Climatology Route (Planned without synoptic U-Net forecast)
     if (stXy && stXy.length > 1) {
+      const stSimple = simplifyRoute(stXy);
       const stFeat = new Feature({
-        geometry: new LineString(stXy),
+        geometry: new LineString(stSimple),
         inspect: {
           kind: "Naive Baseline Corridor",
           title: "Static Historical Climatology Route",
@@ -2250,33 +2498,18 @@ export default function App() {
           ],
         },
       });
-      stFeat.setStyle(
-        new Style({
-          stroke: new Stroke({
-            color: "rgba(148, 163, 184, 0.82)",
-            width: 2.25,
-            lineDash: [7, 5],
-          }),
-        })
-      );
+      stFeat.setStyle(CLIMATOLOGY_LINE_STYLE);
       src.addFeature(stFeat);
 
       // Highlight High-Risk Heavy Pack-Ice Segments (≥40% SIC) along the Naive Climatology Route
       const highRiskPts = stMetrics?.high_risk || [];
       if (highRiskPts.length > 0) {
-        const riskCoords = highRiskPts.map((pt) => [pt.x_m, pt.y_m]);
+        const riskCoords = simplifyRoute(highRiskPts.map((pt) => [pt.x_m, pt.y_m]));
         if (riskCoords.length > 1) {
           const hazardLine = new Feature({
             geometry: new LineString(riskCoords),
           });
-          hazardLine.setStyle(
-            new Style({
-              stroke: new Stroke({
-                color: "rgba(244, 63, 94, 0.95)",
-                width: 4.2,
-              }),
-            })
-          );
+          hazardLine.setStyle(HAZARD_LINE_STYLE);
           src.addFeature(hazardLine);
         }
 
@@ -2331,88 +2564,44 @@ export default function App() {
       }
     }
 
-    // B. Calculated Optimal Ship Navigation Path (split into Completed Wake + Forward Active Corridor)
+    // B. Calculated Optimal Ship Navigation Path (Static Halo + Optimal Track + Waypoints)
     if (fcXy && fcXy.length > 1) {
+      const fcSimple = simplifyRoute(fcXy);
+
       // Outer safety corridor halo along full optimal route
       const fcCaseFeat = new Feature({
-        geometry: new LineString(fcXy),
+        geometry: new LineString(fcSimple),
       });
-      fcCaseFeat.setStyle(
-        new Style({
-          stroke: new Stroke({
-            color: "rgba(6, 182, 212, 0.22)",
-            width: 9.5,
-          }),
-        })
-      );
+      fcCaseFeat.setStyle(ROUTE_HALO_STYLE);
       src.addFeature(fcCaseFeat);
 
-      const segIdx = Math.max(
-        0,
-        Math.min(
-          fcXy.length - 2,
-          activeShipTelemetry?.segIdx ?? activeShipIdx
-        )
-      );
-      const exactShipPt = activeShipTelemetry
-        ? [activeShipTelemetry.x_m, activeShipTelemetry.y_m]
-        : fcXy[segIdx];
-      const wakeCoords = [...fcXy.slice(0, segIdx + 1), exactShipPt];
-      const forwardCoords = [exactShipPt, ...fcXy.slice(segIdx + 1)];
-
-      // Completed vessel wake behind ship
-      if (wakeCoords.length > 1) {
-        const wakeFeat = new Feature({
-          geometry: new LineString(wakeCoords),
-        });
-        wakeFeat.setStyle(
-          new Style({
-            stroke: new Stroke({
-              color: "rgba(16, 185, 129, 0.88)",
-              width: 2.8,
-              lineDash: [4, 3],
-            }),
-          })
-        );
-        src.addFeature(wakeFeat);
-      }
-
-      // Active forward optimal navigation path ahead of ship
-      if (forwardCoords.length > 1) {
-        const fcFeat = new Feature({
-          geometry: new LineString(forwardCoords),
-          inspect: {
-            kind: "Calculated Ship Avoidance Path",
-            title: "U-Net Forecast-Aware A* Corridor",
-            subtitle: `Time-dependent 8-neighbor optimal avoidance path (λ = ${wRisk.toFixed(
-              2
-            )})`,
-            metrics: [
-              {
-                label: "Heavy-Ice Exposure (≥40% SIC)",
-                value: `${fcMetrics?.heavy_ice_hours ?? 0} hours`,
-              },
-              {
-                label: "Total Transit Duration",
-                value: `${fcMetrics?.hours ?? "—"} hours`,
-              },
-              {
-                label: "Track Distance",
-                value: `${fcMetrics?.distance_km ?? "—"} km`,
-              },
-            ],
-          },
-        });
-        fcFeat.setStyle(
-          new Style({
-            stroke: new Stroke({
-              color: "#22d3ee",
-              width: 3.4,
-            }),
-          })
-        );
-        src.addFeature(fcFeat);
-      }
+      // Full optimal forecast-aware corridor polyline (completed wake overlays cleanly on shipSourceRef)
+      const fcFeat = new Feature({
+        geometry: new LineString(fcSimple),
+        inspect: {
+          kind: "Calculated Ship Avoidance Path",
+          title: "U-Net Forecast-Aware A* Corridor",
+          subtitle: `Time-dependent 8-neighbor optimal avoidance path (λ = ${wRisk.toFixed(
+            2
+          )})`,
+          metrics: [
+            {
+              label: "Heavy-Ice Exposure (≥40% SIC)",
+              value: `${fcMetrics?.heavy_ice_hours ?? 0} hours`,
+            },
+            {
+              label: "Total Transit Duration",
+              value: `${fcMetrics?.hours ?? "—"} hours`,
+            },
+            {
+              label: "Track Distance",
+              value: `${fcMetrics?.distance_km ?? "—"} km`,
+            },
+          ],
+        },
+      });
+      fcFeat.setStyle(ROUTE_OPTIMAL_STYLE);
+      src.addFeature(fcFeat);
 
       // C. Dynamic Course-Correction Vectors & Maneuver Callouts (circumventing high-risk ice zones)
       if (showCourseCorrections && courseCorrections.length > 0) {
@@ -2449,15 +2638,7 @@ export default function App() {
               ]),
               inspect: ccInspect,
             });
-            vecFeat.setStyle(
-              new Style({
-                stroke: new Stroke({
-                  color: "rgba(251, 191, 36, 0.85)",
-                  width: 1.9,
-                  lineDash: [4, 3],
-                }),
-              })
-            );
+            vecFeat.setStyle(COURSE_VEC_STYLE);
             src.addFeature(vecFeat);
 
             const dx = cc.fc_x_m - cc.st_x_m;
@@ -2480,14 +2661,7 @@ export default function App() {
               ]),
               inspect: ccInspect,
             });
-            headFeat.setStyle(
-              new Style({
-                stroke: new Stroke({
-                  color: "#fbbf24",
-                  width: 2.2,
-                }),
-              })
-            );
+            headFeat.setStyle(COURSE_HEAD_STYLE);
             src.addFeature(headFeat);
           }
 
@@ -2557,231 +2731,251 @@ export default function App() {
         );
         src.addFeature(wpFeat);
       }
+    }
 
-      // E. High-Visibility Oriented Vessel Hull Marker + Kelvin Wake + Target Lock Crosshair (RV POLAR EXPLORER)
-      const idx = Math.max(0, Math.min(fcXy.length - 1, activeShipIdx));
-      const shipCoord = activeShipTelemetry
-        ? [activeShipTelemetry.x_m, activeShipTelemetry.y_m]
-        : fcXy[idx] || fcXy[0];
-      const nextCoord = activeShipTelemetry
-        ? [activeShipTelemetry.next_x_m, activeShipTelemetry.next_y_m]
-        : fcXy[Math.min(fcXy.length - 1, idx + 1)] || shipCoord;
-      const prevCoord = shipCoord;
-      const tel = activeShipTelemetry ||
-        fcTelemetry[idx] || {
-          lon: 52.5,
-          lat: -56.0,
-          hour: 0,
-          sic: 0,
-          speed_kmh: 22.0,
-          cog_deg: 145,
-        };
-
-      const dxShip = nextCoord[0] - prevCoord[0];
-      const dyShip = nextCoord[1] - prevCoord[1];
-      const lenShip = Math.hypot(dxShip, dyShip) || 1;
-      const ux = dxShip / lenShip;
-      const uy = dyShip / lenShip;
-      const px = -uy;
-      const py = ux;
-
-      // 1. Ship Radar / Safety Surveillance Ring (68 km radius)
-      const radarRing = [];
-      const radarR = 68000;
-      for (let a = 0; a <= 32; a++) {
-        const ang = (a / 32) * 2 * Math.PI;
-        radarRing.push([
-          shipCoord[0] + radarR * Math.cos(ang),
-          shipCoord[1] + radarR * Math.sin(ang),
-        ]);
-      }
-      const radarFeat = new Feature({
-        geometry: new Polygon([radarRing]),
-      });
-      radarFeat.setStyle(
-        new Style({
-          fill: new Fill({ color: "rgba(163, 230, 53, 0.14)" }),
-          stroke: new Stroke({
-            color: "rgba(163, 230, 53, 0.88)",
-            width: 2.0,
-            lineDash: [5, 4],
-          }),
-        })
-      );
-      src.addFeature(radarFeat);
-
-      // 1b. Target Lock Crosshair Ticks around Ship Location
-      const crossInner = 72000;
-      const crossOuter = 112000;
-      for (const [cxDir, cyDir] of [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ]) {
-        const tickFeat = new Feature({
-          geometry: new LineString([
-            [shipCoord[0] + cxDir * crossInner, shipCoord[1] + cyDir * crossInner],
-            [shipCoord[0] + cxDir * crossOuter, shipCoord[1] + cyDir * crossOuter],
-          ]),
-        });
-        tickFeat.setStyle(
-          new Style({
-            stroke: new Stroke({
-              color: "#bef264",
-              width: 2.6,
-            }),
-          })
-        );
-        src.addFeature(tickFeat);
-      }
-
-      // 2. Ship Velocity / Heading Leader Line
-      const leaderFeat = new Feature({
-        geometry: new LineString([
-          shipCoord,
-          [shipCoord[0] + ux * 145000, shipCoord[1] + uy * 145000],
-        ]),
-      });
-      leaderFeat.setStyle(
-        new Style({
-          stroke: new Stroke({
-            color: "#a3e635",
-            width: 2.8,
-            lineDash: [6, 3],
-          }),
-        })
-      );
-      src.addFeature(leaderFeat);
-
-      // 2b. Kelvin V-Wave Stern Wake Arms behind 2D Ship Hull
-      const wakeArmLen = 115000;
-      const wakeSpread = 46000;
-      const sternPt = [
-        shipCoord[0] - ux * 42000,
-        shipCoord[1] - uy * 42000,
-      ];
-      const wakeVFeat = new Feature({
-        geometry: new LineString([
-          [
-            sternPt[0] - ux * wakeArmLen + px * wakeSpread,
-            sternPt[1] - uy * wakeArmLen + py * wakeSpread,
-          ],
-          sternPt,
-          [
-            sternPt[0] - ux * wakeArmLen - px * wakeSpread,
-            sternPt[1] - uy * wakeArmLen - py * wakeSpread,
-          ],
-        ]),
-      });
-      wakeVFeat.setStyle(
-        new Style({
-          stroke: new Stroke({
-            color: "rgba(34, 211, 238, 0.72)",
-            width: 2.2,
-            lineDash: [5, 3],
-          }),
-        })
-      );
-      src.addFeature(wakeVFeat);
-
-      // 3. Enlarged High-Visibility Neon Lime-Chartreuse Icebreaker Ship Hull Polygon
-      const hullLen = 78000;
-      const hullBeam = 33000;
-      const bow = [
-        shipCoord[0] + ux * hullLen,
-        shipCoord[1] + uy * hullLen,
-      ];
-      const stbdMid = [
-        shipCoord[0] + ux * (hullLen * 0.18) + px * hullBeam,
-        shipCoord[1] + uy * (hullLen * 0.18) + py * hullBeam,
-      ];
-      const stbdStern = [
-        shipCoord[0] - ux * (hullLen * 0.78) + px * (hullBeam * 0.88),
-        shipCoord[1] - uy * (hullLen * 0.78) + py * (hullBeam * 0.88),
-      ];
-      const portStern = [
-        shipCoord[0] - ux * (hullLen * 0.78) - px * (hullBeam * 0.88),
-        shipCoord[1] - uy * (hullLen * 0.78) - py * (hullBeam * 0.88),
-      ];
-      const portMid = [
-        shipCoord[0] + ux * (hullLen * 0.18) - px * hullBeam,
-        shipCoord[1] + uy * (hullLen * 0.18) - py * hullBeam,
-      ];
-
-      const hullFeat = new Feature({
-        geometry: new Polygon([[bow, stbdMid, stbdStern, portStern, portMid, bow]]),
-        inspect: {
-          kind: "PC6 Ice-Strengthened Research Vessel",
-          title: scenario?.ship?.name || "RV Polar Explorer",
-          subtitle: `${Math.abs(tel.lat).toFixed(2)}°S, ${Math.abs(
-            tel.lon
-          ).toFixed(2)}°E · Voyage T+${Math.round(tel.hour)}h`,
-          metrics: [
-            {
-              label: "Course & Speed",
-              value: `COG ${tel.cog_deg}° · ${tel.speed_kmh} km/h`,
-            },
-            {
-              label: "Local Sea-Ice Concentration",
-              value: `${(tel.sic * 100).toFixed(1)}% SIC (Limit 70%)`,
-            },
-            {
-              label: "Active Guidance",
-              value: "Following U-Net A* Avoidance Corridor",
-            },
-          ],
-        },
-      });
-      hullFeat.setStyle(
-        new Style({
-          fill: new Fill({ color: "#a3e635" }),
-          stroke: new Stroke({ color: "#ecfccb", width: 3.0 }),
-        })
-      );
-      src.addFeature(hullFeat);
-
-      const shipLabelFeat = new Feature({
-        geometry: new Point(shipCoord),
-        inspect: hullFeat.get("inspect"),
-      });
-      shipLabelFeat.setStyle(
-        new Style({
-          image: new CircleStyle({
-            radius: 6.0,
-            fill: new Fill({ color: "#fef08a" }),
-            stroke: new Stroke({ color: "#1a2e05", width: 2.2 }),
-          }),
-          text: new TextStyle({
-            text: `SHIP: RV POLAR EXPLORER [${Math.abs(tel.lat).toFixed(1)}°S, ${Math.abs(
-              tel.lon
-            ).toFixed(1)}°E]\nCOG ${tel.cog_deg}° · ${tel.speed_kmh} km/h · ${Math.round(
-              tel.sic * 100
-            )}% SIC`,
-            offsetY: -34,
-            font: "700 11px 'JetBrains Mono', monospace",
-            fill: new Fill({ color: "#d9f99d" }),
-            stroke: new Stroke({ color: "#07090e", width: 4.0 }),
-          }),
-        })
-      );
-      src.addFeature(shipLabelFeat);
+    if (typeof window !== "undefined") {
+      const reductionPct =
+        rawPolyVertices > 0
+          ? Number(
+              (
+                ((rawPolyVertices - simplifiedPolyVertices) / rawPolyVertices) *
+                100
+              ).toFixed(1)
+            )
+          : 0;
+      window.__ARGOS_PERF__ = {
+        ...(window.__ARGOS_PERF__ || {}),
+        olPolylineToleranceM: polyTolM,
+        olPolylineVerticesRaw: rawPolyVertices,
+        olPolylineVerticesSimplified: simplifiedPolyVertices,
+        olPolylineReductionPct: reductionPct,
+      };
     }
   }, [
     routeData,
     showRoutes,
     showCourseCorrections,
+    wRisk,
+    canvasProfile2d,
+  ]);
+
+  // 8a. Dedicated High-Frequency Ship Layer (Wake + Oriented Vessel Hull + Radar Ring)
+  // Updates independently without invalidating or re-tessellating static waypoint polylines.
+  useEffect(() => {
+    const src = shipSourceRef.current;
+    src.clear(true);
+    const fcXy = routeData?.forecast_aware?.xy;
+    if (!showRoutes || !fcXy || fcXy.length < 2) return;
+
+    const fcTelemetry = routeData?.forecast_aware?.metrics?.telemetry || [];
+    const segIdx = Math.max(
+      0,
+      Math.min(fcXy.length - 2, activeShipTelemetry?.segIdx ?? activeShipIdx)
+    );
+    const idx = Math.max(0, Math.min(fcXy.length - 1, activeShipIdx));
+    const shipCoord = activeShipTelemetry
+      ? [activeShipTelemetry.x_m, activeShipTelemetry.y_m]
+      : fcXy[idx] || fcXy[0];
+    const nextCoord = activeShipTelemetry
+      ? [activeShipTelemetry.next_x_m, activeShipTelemetry.next_y_m]
+      : fcXy[Math.min(fcXy.length - 1, idx + 1)] || shipCoord;
+    const tel = activeShipTelemetry ||
+      fcTelemetry[idx] || {
+        lon: 52.5,
+        lat: -56.0,
+        hour: 0,
+        sic: 0,
+        speed_kmh: 22.0,
+        cog_deg: 145,
+      };
+
+    // Completed vessel wake behind ship (RDP-simplified on mobile)
+    const rawWake = [...fcXy.slice(0, segIdx + 1), shipCoord];
+    const wakeCoords = simplifyPolyline2D(
+      rawWake,
+      canvasProfile2d.polylineToleranceM,
+      canvasProfile2d.isMobile ? 48 : 160
+    );
+    if (wakeCoords.length > 1) {
+      const wakeFeat = new Feature({
+        geometry: new LineString(wakeCoords),
+      });
+      wakeFeat.setStyle(ROUTE_WAKE_STYLE);
+      src.addFeature(wakeFeat);
+    }
+
+    const dxShip = nextCoord[0] - shipCoord[0];
+    const dyShip = nextCoord[1] - shipCoord[1];
+    const lenShip = Math.hypot(dxShip, dyShip) || 1;
+    const ux = dxShip / lenShip;
+    const uy = dyShip / lenShip;
+    const px = -uy;
+    const py = ux;
+
+    // 1. Ship Radar / Safety Surveillance Ring (68 km radius; adaptive vertex count on mobile)
+    const radarRing = [];
+    const radarR = 68000;
+    const radarSteps = canvasProfile2d.isMobile ? 16 : 32;
+    for (let a = 0; a <= radarSteps; a++) {
+      const ang = (a / radarSteps) * 2 * Math.PI;
+      radarRing.push([
+        shipCoord[0] + radarR * Math.cos(ang),
+        shipCoord[1] + radarR * Math.sin(ang),
+      ]);
+    }
+    const radarFeat = new Feature({
+      geometry: new Polygon([radarRing]),
+    });
+    radarFeat.setStyle(RADAR_RING_STYLE);
+    src.addFeature(radarFeat);
+
+    // 1b. Target Lock Crosshair Ticks around Ship Location
+    const crossInner = 72000;
+    const crossOuter = 112000;
+    for (const [cxDir, cyDir] of [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ]) {
+      const tickFeat = new Feature({
+        geometry: new LineString([
+          [shipCoord[0] + cxDir * crossInner, shipCoord[1] + cyDir * crossInner],
+          [shipCoord[0] + cxDir * crossOuter, shipCoord[1] + cyDir * crossOuter],
+        ]),
+      });
+      tickFeat.setStyle(CROSSHAIR_TICK_STYLE);
+      src.addFeature(tickFeat);
+    }
+
+    // 2. Ship Velocity / Heading Leader Line
+    const leaderFeat = new Feature({
+      geometry: new LineString([
+        shipCoord,
+        [shipCoord[0] + ux * 145000, shipCoord[1] + uy * 145000],
+      ]),
+    });
+    leaderFeat.setStyle(SHIP_LEADER_STYLE);
+    src.addFeature(leaderFeat);
+
+    // 2b. Kelvin V-Wave Stern Wake Arms behind 2D Ship Hull
+    const wakeArmLen = 115000;
+    const wakeSpread = 46000;
+    const sternPt = [shipCoord[0] - ux * 42000, shipCoord[1] - uy * 42000];
+    const wakeVFeat = new Feature({
+      geometry: new LineString([
+        [
+          sternPt[0] - ux * wakeArmLen + px * wakeSpread,
+          sternPt[1] - uy * wakeArmLen + py * wakeSpread,
+        ],
+        sternPt,
+        [
+          sternPt[0] - ux * wakeArmLen - px * wakeSpread,
+          sternPt[1] - uy * wakeArmLen - py * wakeSpread,
+        ],
+      ]),
+    });
+    wakeVFeat.setStyle(SHIP_WAKE_V_STYLE);
+    src.addFeature(wakeVFeat);
+
+    // 3. Enlarged High-Visibility Neon Lime-Chartreuse Icebreaker Ship Hull Polygon
+    const hullLen = 78000;
+    const hullBeam = 33000;
+    const bow = [shipCoord[0] + ux * hullLen, shipCoord[1] + uy * hullLen];
+    const stbdMid = [
+      shipCoord[0] + ux * (hullLen * 0.18) + px * hullBeam,
+      shipCoord[1] + uy * (hullLen * 0.18) + py * hullBeam,
+    ];
+    const stbdStern = [
+      shipCoord[0] - ux * (hullLen * 0.78) + px * (hullBeam * 0.88),
+      shipCoord[1] - uy * (hullLen * 0.78) + py * (hullBeam * 0.88),
+    ];
+    const portStern = [
+      shipCoord[0] - ux * (hullLen * 0.78) - px * (hullBeam * 0.88),
+      shipCoord[1] - uy * (hullLen * 0.78) - py * (hullBeam * 0.88),
+    ];
+    const portMid = [
+      shipCoord[0] + ux * (hullLen * 0.18) - px * hullBeam,
+      shipCoord[1] + uy * (hullLen * 0.18) - py * hullBeam,
+    ];
+
+    const shipInspect = {
+      kind: "PC6 Ice-Strengthened Research Vessel",
+      title: scenario?.ship?.name || "RV Polar Explorer",
+      subtitle: `${Math.abs(tel.lat).toFixed(2)}°S, ${Math.abs(
+        tel.lon
+      ).toFixed(2)}°E · Voyage T+${Math.round(tel.hour)}h`,
+      metrics: [
+        {
+          label: "Course & Speed",
+          value: `COG ${tel.cog_deg}° · ${tel.speed_kmh} km/h`,
+        },
+        {
+          label: "Local Sea-Ice Concentration",
+          value: `${(tel.sic * 100).toFixed(1)}% SIC (Limit 70%)`,
+        },
+        {
+          label: "Active Guidance",
+          value: "Following U-Net A* Avoidance Corridor",
+        },
+      ],
+    };
+
+    const hullFeat = new Feature({
+      geometry: new Polygon([[bow, stbdMid, stbdStern, portStern, portMid, bow]]),
+      inspect: shipInspect,
+    });
+    hullFeat.setStyle(SHIP_HULL_STYLE);
+    src.addFeature(hullFeat);
+
+    const shipLabelFeat = new Feature({
+      geometry: new Point(shipCoord),
+      inspect: shipInspect,
+    });
+    shipLabelFeat.setStyle(
+      new Style({
+        image: new CircleStyle({
+          radius: 6.0,
+          fill: new Fill({ color: "#fef08a" }),
+          stroke: new Stroke({ color: "#1a2e05", width: 2.2 }),
+        }),
+        text: new TextStyle({
+          text: `SHIP: RV POLAR EXPLORER [${Math.abs(tel.lat).toFixed(1)}°S, ${Math.abs(
+            tel.lon
+          ).toFixed(1)}°E]\nCOG ${tel.cog_deg}° · ${tel.speed_kmh} km/h · ${Math.round(
+            tel.sic * 100
+          )}% SIC`,
+          offsetY: -34,
+          font: "700 11px 'JetBrains Mono', monospace",
+          fill: new Fill({ color: "#d9f99d" }),
+          stroke: new Stroke({ color: "#07090e", width: 4.0 }),
+        }),
+      })
+    );
+    src.addFeature(shipLabelFeat);
+  }, [
+    routeData,
+    showRoutes,
     activeShipIdx,
     activeShipTelemetry,
     scenario,
-    wRisk,
+    canvasProfile2d,
   ]);
 
+  // Sync ship position ref for pulse effect without restarting interval every animation tick
+  useEffect(() => {
+    activeShipPulseRef.current = {
+      idx: activeShipIdx,
+      telemetry: activeShipTelemetry,
+    };
+  }, [activeShipIdx, activeShipTelemetry]);
+
   // 8b. Real-Time Animated Optimal Path Flow Indicator, Expanding Ship Beacon & Windy.com Comet Streaks
+  // Strictly paused when viewing 3D Globe or Landing Page, and throttled on mobile viewports.
   useEffect(() => {
     const src = pulseSourceRef.current;
-    if (showLanding) {
-      src.clear();
+    if (showLanding || viewMode !== "2d") {
+      src.clear(true);
       return;
     }
     const hasRoutePulse = Boolean(routeData?.forecast_aware?.xy && showRoutes);
@@ -2789,14 +2983,20 @@ export default function App() {
       showWeatherFigures && weatherOverlays?.flowTracks?.length
     );
     if (!hasRoutePulse && !hasWindComets) {
-      src.clear();
+      src.clear(true);
       return;
     }
 
     let phase = 0;
+    const isMobile2d = canvasProfile2d.isMobile;
+    const tickMs = isMobile2d ? 220 : 100;
+    const beaconSteps = isMobile2d ? 16 : 28;
+    const chevronStride = isMobile2d ? 10 : 6;
+
     const timer = setInterval(() => {
-      phase = (phase + 0.032) % 1;
-      src.clear();
+      if (typeof document !== "undefined" && document.hidden) return;
+      phase = (phase + (isMobile2d ? 0.08 : 0.045)) % 1;
+      src.clear(true);
 
       // A. Short Moving Wind & Current Wisps on 2D Chart (Zero Long Static Purple Lines)
       if (hasWindComets) {
@@ -2882,9 +3082,10 @@ export default function App() {
       const fcXy = routeData.forecast_aware.xy;
       if (!fcXy || fcXy.length < 2) return;
 
-      const shipIdx = Math.max(0, Math.min(fcXy.length - 1, activeShipIdx));
-      const shipCoord = activeShipTelemetry
-        ? [activeShipTelemetry.x_m, activeShipTelemetry.y_m]
+      const liveShip = activeShipPulseRef.current;
+      const shipIdx = Math.max(0, Math.min(fcXy.length - 1, liveShip.idx));
+      const shipCoord = liveShip.telemetry
+        ? [liveShip.telemetry.x_m, liveShip.telemetry.y_m]
         : fcXy[shipIdx];
 
       // 1. Dual Expanding Sonar Beacon Rings around Ship Location
@@ -2893,8 +3094,8 @@ export default function App() {
         const radius = 24000 + ringPhase * 92000;
         const alpha = Math.max(0.05, (1 - ringPhase) * 0.75);
         const pts = [];
-        for (let a = 0; a <= 32; a++) {
-          const ang = (a / 32) * 2 * Math.PI;
+        for (let a = 0; a <= beaconSteps; a++) {
+          const ang = (a / beaconSteps) * 2 * Math.PI;
           pts.push([
             shipCoord[0] + radius * Math.cos(ang),
             shipCoord[1] + radius * Math.sin(ang),
@@ -2917,12 +3118,11 @@ export default function App() {
       // 2. Real-Time Animated Guidance Chevrons Streaming Along Forward Optimal Navigation Path
       const forwardCoords = fcXy.slice(shipIdx);
       if (forwardCoords.length > 2) {
-        const stride = 6;
-        const offset = Math.floor(phase * stride);
+        const offset = Math.floor(phase * chevronStride);
         for (
           let i = Math.max(1, offset);
           i < forwardCoords.length - 1;
-          i += stride
+          i += chevronStride
         ) {
           const [x0, y0] = forwardCoords[i - 1];
           const [x1, y1] = forwardCoords[i];
@@ -2941,28 +3141,21 @@ export default function App() {
           const chevFeat = new Feature({
             geometry: new LineString(chevCoords),
           });
-          chevFeat.setStyle(
-            new Style({
-              stroke: new Stroke({
-                color: "rgba(165, 243, 252, 0.95)",
-                width: 2.5,
-              }),
-            })
-          );
+          chevFeat.setStyle(PULSE_CHEVRON_STYLE);
           src.addFeature(chevFeat);
         }
       }
-    }, 55);
+    }, tickMs);
 
     return () => clearInterval(timer);
   }, [
     showLanding,
+    viewMode,
     routeData,
     showRoutes,
-    activeShipIdx,
-    activeShipTelemetry,
     showWeatherFigures,
     weatherOverlays,
+    canvasProfile2d.isMobile,
   ]);
 
   // 9. Update Real-World Tabular Icebergs, Past Scatterometer Tracks, 7-Day Predicted Paths & Swept Cones
@@ -3359,9 +3552,15 @@ export default function App() {
     }
 
     // 4. Week 6: Multi-scene iceberg track history polylines & split/merge markers
+    const w68TolM = canvasProfile2d.polylineToleranceM;
+    const w68MaxPts = canvasProfile2d.isMobile ? 64 : 180;
     for (const trk of week67Tracks || []) {
       if (!trk.points || trk.points.length < 2) continue;
-      const lineCoords = trk.points.map((pt) => proj4("EPSG:4326", "EPSG:3412", [pt.lon, pt.lat]));
+      const lineCoords = simplifyPolyline2D(
+        trk.points.map((pt) => proj4("EPSG:4326", "EPSG:3412", [pt.lon, pt.lat])),
+        w68TolM,
+        w68MaxPts
+      );
       const lineFeat = new Feature({
         geometry: new LineString(lineCoords),
         inspect: {
@@ -3416,7 +3615,10 @@ export default function App() {
         .sort((a, b) => b.percentile - a.percentile);
       for (const el of sortedEllipses) {
         if (!el.polygonCoords || el.polygonCoords.length < 4) continue;
-        const ring = el.polygonCoords.map(([lon, lat]) => proj4("EPSG:4326", "EPSG:3412", [lon, lat]));
+        const ring = simplifyPolygonRing2D(
+          el.polygonCoords.map(([lon, lat]) => proj4("EPSG:4326", "EPSG:3412", [lon, lat])),
+          w68TolM
+        );
         const elFeat = new Feature({
           geometry: new Polygon([ring]),
           inspect: {
@@ -3434,45 +3636,39 @@ export default function App() {
           },
         });
         elFeat.setStyle(
-          new Style({
-            fill: new Fill({
-              color:
-                el.percentile === 90
-                  ? "rgba(245, 158, 11, 0.14)"
-                  : el.percentile === 75
-                    ? "rgba(56, 189, 248, 0.18)"
-                    : "rgba(52, 211, 153, 0.24)",
-            }),
-            stroke: new Stroke({
-              color: el.percentile === 90 ? "#f59e0b" : el.percentile === 75 ? "#38bdf8" : "#34d399",
-              width: el.percentile === 90 ? 1.8 : 1.3,
-              lineDash: el.percentile === 90 ? [5, 4] : undefined,
-            }),
-          })
+          el.percentile === 90
+            ? ELLIPSE_STYLE_90
+            : el.percentile === 75
+              ? ELLIPSE_STYLE_75
+              : ELLIPSE_STYLE_50
         );
         src.addFeature(elFeat);
       }
 
       if (week67DriftCones.meanTrack?.length >= 2) {
-        const meanLine = week67DriftCones.meanTrack.map((p) =>
-          proj4("EPSG:4326", "EPSG:3412", [p.lon, p.lat])
+        const meanLine = simplifyPolyline2D(
+          week67DriftCones.meanTrack.map((p) =>
+            proj4("EPSG:4326", "EPSG:3412", [p.lon, p.lat])
+          ),
+          w68TolM,
+          w68MaxPts
         );
         const meanFeat = new Feature({
           geometry: new LineString(meanLine),
         });
-        meanFeat.setStyle(
-          new Style({
-            stroke: new Stroke({ color: "#22d3ee", width: 2.8 }),
-          })
-        );
+        meanFeat.setStyle(MEAN_TRACK_STYLE);
         src.addFeature(meanFeat);
       }
     }
 
     // Week 8 Routing v2 Ensemble CVaR Route + User No-Go Polygons on 2D Chart
     if (week8V2Plan?.selectedRoute?.waypoints?.length >= 2) {
-      const v2Line = week8V2Plan.selectedRoute.waypoints.map((p) =>
-        proj4("EPSG:4326", "EPSG:3412", [p.lon, p.lat])
+      const v2Line = simplifyPolyline2D(
+        week8V2Plan.selectedRoute.waypoints.map((p) =>
+          proj4("EPSG:4326", "EPSG:3412", [p.lon, p.lat])
+        ),
+        w68TolM,
+        w68MaxPts
       );
       const v2Feat = new Feature({
         geometry: new LineString(v2Line),
@@ -3485,11 +3681,7 @@ export default function App() {
           ],
         },
       });
-      v2Feat.setStyle(
-        new Style({
-          stroke: new Stroke({ color: "#38bdf8", width: 3.4 }),
-        })
-      );
+      v2Feat.setStyle(WEEK8_V2_ROUTE_STYLE);
       src.addFeature(v2Feat);
 
       const noGos = week8V2Plan.requestEcho?.constraints?.noGoPolygons || [];
@@ -3501,32 +3693,27 @@ export default function App() {
         const ngFeat = new Feature({
           geometry: new Polygon([ring]),
         });
-        ngFeat.setStyle(
-          new Style({
-            fill: new Fill({ color: "rgba(239, 68, 68, 0.24)" }),
-            stroke: new Stroke({ color: "#ef4444", width: 2, lineDash: [5, 4] }),
-          })
-        );
+        ngFeat.setStyle(WEEK8_NOGO_STYLE);
         src.addFeature(ngFeat);
       }
     }
-  }, [week2Detections, showWeek2Polygons, activeSarBounds, week67Tracks, week67DriftCones, week8V2Plan]);
+  }, [week2Detections, showWeek2Polygons, activeSarBounds, week67Tracks, week67DriftCones, week8V2Plan, canvasProfile2d]);
 
   // Render Week 3 Time-Dependent 3-Alternative Routes (Fastest / Balanced / Safest) + Berg Buffers on 2D Polar Chart
   useEffect(() => {
     const src = week3RouteSourceRef.current;
-    src.clear();
+    src.clear(true);
     if (!showWeek3Routes || !week3Plan?.alternatives) return;
 
-    // 1. Configurable hard-obstacle iceberg buffer rings
+    // 1. Configurable hard-obstacle iceberg buffer rings (adaptive ring density on mobile)
     const obstacles = week3Plan.obstacles || [];
+    const ringSteps = canvasProfile2d.isMobile ? 14 : 24;
     for (const obs of obstacles) {
       const centerProj = proj4("EPSG:4326", "EPSG:3412", [obs.lon, obs.lat]);
       const radiusM = Math.max(obs.bufferNm * 1852, (obs.lengthM || 500) * 0.5 + obs.bufferNm * 1852);
       const ring = [];
-      const steps = 24;
-      for (let i = 0; i <= steps; i++) {
-        const ang = (i / steps) * Math.PI * 2;
+      for (let i = 0; i <= ringSteps; i++) {
+        const ang = (i / ringSteps) * Math.PI * 2;
         ring.push([
           centerProj[0] + Math.cos(ang) * radiusM,
           centerProj[1] + Math.sin(ang) * radiusM,
@@ -3545,33 +3732,28 @@ export default function App() {
           ],
         },
       });
-      bufFeat.setStyle(
-        new Style({
-          fill: new Fill({ color: "rgba(239, 68, 68, 0.14)" }),
-          stroke: new Stroke({
-            color: "rgba(248, 113, 113, 0.78)",
-            width: 1.4,
-            lineDash: [4, 4],
-          }),
-        })
-      );
+      bufFeat.setStyle(WEEK3_BUFFER_STYLE);
       src.addFeature(bufFeat);
     }
 
-    // 2. Render all 3 Week 3 route alternatives (Fastest / Balanced / Safest)
+    // 2. Render all 3 Week 3 route alternatives (Fastest / Balanced / Safest) with RDP simplification
     const presetOrder = ["fastest", "balanced", "safest"];
     const dashMap = {
       fastest: [8, 5],
       balanced: undefined,
       safest: [3, 4],
     };
+    const w3TolM = canvasProfile2d.polylineToleranceM;
+    const w3MaxPts = canvasProfile2d.isMobile ? 64 : 180;
 
     for (const presetId of presetOrder) {
       const alt = week3Plan.alternatives[presetId];
       if (!alt?.waypoints?.length) continue;
       const isSelected = week3Plan.selectedPreset === presetId;
-      const coords = alt.waypoints.map((wp) =>
-        proj4("EPSG:4326", "EPSG:3412", [wp.lon, wp.lat])
+      const coords = simplifyPolyline2D(
+        alt.waypoints.map((wp) => proj4("EPSG:4326", "EPSG:3412", [wp.lon, wp.lat])),
+        w3TolM,
+        w3MaxPts
       );
       const lineFeat = new Feature({
         geometry: new LineString(coords),
@@ -3610,7 +3792,7 @@ export default function App() {
       );
       src.addFeature(lineFeat);
     }
-  }, [week3Plan, showWeek3Routes]);
+  }, [week3Plan, showWeek3Routes, canvasProfile2d]);
 
   // Handler: Train / Fine-Tune the Small U-Net Model live
   async function handleTrainModel(epochs = 5, reset = false) {

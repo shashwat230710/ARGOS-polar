@@ -9,8 +9,30 @@ import * as THREE from "three";
 import proj4 from "proj4";
 import { latLngToCell } from "h3-js";
 import { sicRgba, errorRgba, riskRgba } from "./colormap.js";
+import {
+  getCanvasRenderProfile,
+  simplifyPolyline2D,
+  paintCoastlineAndContoursToBuffer,
+  disposeObject3DTree,
+} from "./lib/canvasPerfOptimizer";
 
 const R_GLOBE = 215;
+
+function detectSoftwareWebGL() {
+  if (typeof document === "undefined") return false;
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+    if (!gl) return true;
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || "");
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Interactive 3D Polar Globe & Sector Terrain Navigation Map (Three.js WebGL)
@@ -327,8 +349,15 @@ const Map3DView = forwardRef(function Map3DView(
     const container = mountRef.current;
     if (!container || !scenario) return;
 
-    const width = container.clientWidth || 960;
-    const height = container.clientHeight || 660;
+    const width = container.clientWidth || window.innerWidth || 960;
+    const height = container.clientHeight || window.innerHeight || 660;
+    const isSoftwareGl = detectSoftwareWebGL();
+    const renderProfile = getCanvasRenderProfile({
+      viewportWidth: width,
+      devicePixelRatio: window.devicePixelRatio || 1,
+      isSoftwareGl,
+      cameraRadius3d: threeRef.current.curSpherical?.radius ?? 155,
+    });
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color("#040811");
@@ -337,11 +366,12 @@ const Map3DView = forwardRef(function Map3DView(
     const camera = new THREE.PerspectiveCamera(40, width / height, 1, 1600);
 
     const renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !isSoftwareGl,
       powerPreference: "high-performance",
     });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(renderProfile.pixelRatio);
     container.innerHTML = "";
     container.appendChild(renderer.domElement);
 
@@ -394,7 +424,11 @@ const Map3DView = forwardRef(function Map3DView(
 
     const globeSphereTex = new THREE.CanvasTexture(globeCanvas);
     globeSphereTex.colorSpace = THREE.SRGBColorSpace;
-    const globeSphereGeo = new THREE.SphereGeometry(R_GLOBE - 0.55, 72, 54);
+    const globeSphereGeo = new THREE.SphereGeometry(
+      R_GLOBE - 0.55,
+      renderProfile.globeSegmentsW,
+      renderProfile.globeSegmentsH
+    );
     const globeSphereMat = new THREE.MeshStandardMaterial({
       map: globeSphereTex,
       roughness: 0.72,
@@ -404,7 +438,11 @@ const Map3DView = forwardRef(function Map3DView(
     globeSphereMesh.position.set(0, -R_GLOBE, 0);
     globeBackdropGroup.add(globeSphereMesh);
 
-    const atmoGeo = new THREE.SphereGeometry(R_GLOBE + 3.2, 64, 48);
+    const atmoGeo = new THREE.SphereGeometry(
+      R_GLOBE + 3.2,
+      Math.max(28, renderProfile.globeSegmentsW - 8),
+      Math.max(20, renderProfile.globeSegmentsH - 6)
+    );
     const atmoMat = new THREE.MeshBasicMaterial({
       color: 0x0ea5e9,
       transparent: true,
@@ -415,7 +453,11 @@ const Map3DView = forwardRef(function Map3DView(
     atmoMesh.position.set(0, -R_GLOBE, 0);
     globeBackdropGroup.add(atmoMesh);
 
-    const orbitRingGeo = new THREE.RingGeometry(R_GLOBE + 1.5, R_GLOBE + 2.1, 96);
+    const orbitRingGeo = new THREE.RingGeometry(
+      R_GLOBE + 1.5,
+      R_GLOBE + 2.1,
+      renderProfile.isMobile ? 48 : 96
+    );
     orbitRingGeo.rotateX(-Math.PI / 2);
     const orbitRingMat = new THREE.MeshBasicMaterial({
       color: 0x1e3a5f,
@@ -429,17 +471,38 @@ const Map3DView = forwardRef(function Map3DView(
 
     scene.add(globeBackdropGroup);
 
-    // Create High-Resolution 3D Antarctic Sector Terrain & Sea-Ice Mesh (W x H units, 183 x 159 segments)
-    const terrainGeo = new THREE.PlaneGeometry(W, H, W - 1, H - 1);
+    // Adaptive-Density 3D Antarctic Sector Terrain & Ice-Shelf Mesh
+    // Mobile viewports stride segments (2x -> -75% triangles) while preserving shelf rims
+    const terrainSegX = Math.max(
+      24,
+      Math.floor((W - 1) / renderProfile.terrainStride)
+    );
+    const terrainSegZ = Math.max(
+      24,
+      Math.floor((H - 1) / renderProfile.terrainStride)
+    );
+    const terrainGeo = new THREE.PlaneGeometry(W, H, terrainSegX, terrainSegZ);
     terrainGeo.rotateX(-Math.PI / 2);
 
+    const texScale = renderProfile.textureScale;
     const texCanvas = document.createElement("canvas");
-    texCanvas.width = W * 4;
-    texCanvas.height = H * 4;
+    texCanvas.width = W * texScale;
+    texCanvas.height = H * texScale;
     const terrainTex = new THREE.CanvasTexture(texCanvas);
     terrainTex.minFilter = THREE.LinearFilter;
     terrainTex.magFilter = THREE.LinearFilter;
     terrainTex.colorSpace = THREE.SRGBColorSpace;
+    terrainTex.anisotropy = Math.min(
+      renderProfile.isMobile ? 2 : 4,
+      renderer.capabilities.getMaxAnisotropy?.() || 1
+    );
+
+    // Pooled offscreen cell canvas & ImageData (avoids GC churn on timeline/layer switches)
+    const cellCanvas = document.createElement("canvas");
+    cellCanvas.width = W;
+    cellCanvas.height = H;
+    const cellCtx = cellCanvas.getContext("2d");
+    const cellImgData = cellCtx.createImageData(W, H);
 
     const terrainMat = new THREE.MeshStandardMaterial({
       map: terrainTex,
@@ -450,8 +513,10 @@ const Map3DView = forwardRef(function Map3DView(
     const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
     scene.add(terrainMesh);
 
-    // Sea-level water surface mesh
-    const waterGeo = new THREE.PlaneGeometry(W, H, 48, 40);
+    // Sea-level water surface mesh (adaptive segment count for mobile)
+    const waterSegX = renderProfile.waterSegmentsX;
+    const waterSegZ = renderProfile.waterSegmentsZ;
+    const waterGeo = new THREE.PlaneGeometry(W, H, waterSegX, waterSegZ);
     waterGeo.rotateX(-Math.PI / 2);
     const waterMat = new THREE.MeshStandardMaterial({
       color: 0x0a2748,
@@ -484,6 +549,18 @@ const Map3DView = forwardRef(function Map3DView(
     st.renderer = renderer;
     st.scene = scene;
     st.camera = camera;
+    st.isSoftwareGl = isSoftwareGl;
+    st.renderProfile = renderProfile;
+    st.viewportW = width;
+    st.viewportH = height;
+    st.terrainSegX = terrainSegX;
+    st.terrainSegZ = terrainSegZ;
+    st.waterSegX = waterSegX;
+    st.waterSegZ = waterSegZ;
+    st.texScale = texScale;
+    st.cellCanvas = cellCanvas;
+    st.cellCtx = cellCtx;
+    st.cellImgData = cellImgData;
     st.terrainMesh = terrainMesh;
     st.terrainGeo = terrainGeo;
     st.terrainTex = terrainTex;
@@ -493,6 +570,17 @@ const Map3DView = forwardRef(function Map3DView(
     st.globeBackdropGroup = globeBackdropGroup;
     st.dynamicGroup = dynamicGroup;
     st.pulseGroup = pulseGroup;
+
+    if (typeof window !== "undefined") {
+      window.__ARGOS_PERF__ = {
+        ...(window.__ARGOS_PERF__ || {}),
+        webglTier: renderProfile.tier,
+        webglPixelRatio: renderProfile.pixelRatio,
+        isSoftwareGl,
+        terrainTriangles: terrainSegX * terrainSegZ * 2,
+        textureScale: texScale,
+      };
+    }
 
     applyCameraImmediate();
 
@@ -577,6 +665,14 @@ const Map3DView = forwardRef(function Map3DView(
         setHoverTooltip(null);
         return;
       }
+
+      // Throttle recursive scene raycasting so touch/mouse hover stays smooth on mobile CPUs
+      const nowMs = performance.now();
+      const throttleMs = st.renderProfile?.raycastThrottleMs ?? 30;
+      if (nowMs - (st.lastRaycastMs || 0) < throttleMs) {
+        return;
+      }
+      st.lastRaycastMs = nowMs;
 
       const { hitInspect, terrainPoint, rect } = getIntersection(
         e.clientX,
@@ -756,23 +852,81 @@ const Map3DView = forwardRef(function Map3DView(
       if (!container || !st.renderer || !st.camera) return;
       const cw = container.clientWidth || 800;
       const ch = container.clientHeight || 600;
+      st.viewportW = cw;
+      st.viewportH = ch;
+      const nextProf = getCanvasRenderProfile({
+        viewportWidth: cw,
+        devicePixelRatio: window.devicePixelRatio || 1,
+        isSoftwareGl: st.isSoftwareGl,
+        cameraRadius3d: st.curSpherical?.radius ?? 155,
+      });
+      st.renderProfile = nextProf;
       st.camera.aspect = cw / ch;
       st.camera.updateProjectionMatrix();
+      st.renderer.setPixelRatio(nextProf.pixelRatio);
       st.renderer.setSize(cw, ch);
+      if (typeof window !== "undefined") {
+        window.__ARGOS_PERF__ = {
+          ...(window.__ARGOS_PERF__ || {}),
+          webglTier: nextProf.tier,
+          webglPixelRatio: nextProf.pixelRatio,
+        };
+      }
     });
     ro.observe(container);
 
     let animId = 0;
+    let swTimerId = 0;
+    let isDisposed = false;
+    let pageHidden = typeof document !== "undefined" ? document.hidden : false;
     let phase = 0;
     const tempV = new THREE.Vector3();
+    const sharedUpVec = new THREE.Vector3(0, 1, 0);
+
+    const onVisibilityChange = () => {
+      pageHidden = document.hidden;
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    const scheduleNextFrame = (fn) => {
+      if (isDisposed) return;
+      if (isSoftwareGl) {
+        const gl = renderer.getContext();
+        const hasFence =
+          gl && typeof gl.fenceSync === "function" && gl.SYNC_GPU_COMMANDS_COMPLETE;
+        if (hasFence) {
+          const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+          gl.flush();
+          const poll = () => {
+            if (isDisposed) {
+              if (sync) gl.deleteSync(sync);
+              return;
+            }
+            const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+            if (state === gl.UNSIGNALED) {
+              swTimerId = window.setTimeout(poll, 5);
+            } else {
+              if (sync) gl.deleteSync(sync);
+              swTimerId = window.setTimeout(fn, 80);
+            }
+          };
+          swTimerId = window.setTimeout(poll, 5);
+          return;
+        }
+      }
+      animId = requestAnimationFrame(fn);
+    };
 
     const animate = () => {
-      animId = requestAnimationFrame(animate);
-      if (st.paused) return;
+      if (isDisposed) return;
+      if (st.paused || pageHidden) {
+        scheduleNextFrame(animate);
+        return;
+      }
       phase = (phase + 0.022) % 1;
 
       // Smoothly damp camera spherical coordinates and target for fluid 60fps globe rotation/zoom
-      const damp = 0.2;
+      const damp = isSoftwareGl ? 0.45 : 0.2;
       st.curSpherical.radius +=
         (st.spherical.radius - st.curSpherical.radius) * damp;
       st.curSpherical.phi += (st.spherical.phi - st.curSpherical.phi) * damp;
@@ -815,14 +969,13 @@ const Map3DView = forwardRef(function Map3DView(
         }
         if (st.shipSonarRings?.length) {
           const surfPos = flatXZToSceneVec3(sx, sz, 0.55, st.globeMode);
-          const upV = new THREE.Vector3(0, 1, 0);
           const normV = st.globeMode
             ? flatXZToSurfaceNormal(sx, sz, true)
-            : upV;
+            : sharedUpVec;
           st.shipSonarRings.forEach((rm) => {
             rm.position.copy(surfPos);
             if (st.globeMode) {
-              rm.quaternion.setFromUnitVectors(upV, normV);
+              rm.quaternion.setFromUnitVectors(sharedUpVec, normV);
             } else {
               rm.rotation.set(0, 0, 0);
             }
@@ -915,8 +1068,8 @@ const Map3DView = forwardRef(function Map3DView(
 
       const overlayEl = overlayContainerRef.current;
       if (overlayEl && st.labels.length > 0) {
-        const cw = container.clientWidth || 800;
-        const ch = container.clientHeight || 600;
+        const cw = st.viewportW || 800;
+        const ch = st.viewportH || 600;
         const children = overlayEl.children;
         for (let i = 0; i < st.labels.length; i++) {
           const lbl = st.labels[i];
@@ -949,17 +1102,24 @@ const Map3DView = forwardRef(function Map3DView(
           }
         }
       }
+      scheduleNextFrame(animate);
     };
     animate();
 
     return () => {
+      isDisposed = true;
       cancelAnimationFrame(animId);
+      clearTimeout(swTimerId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       ro.disconnect();
       domElem.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       domElem.removeEventListener("wheel", onWheel);
       domElem.removeEventListener("contextmenu", onContextMenu);
+      disposeObject3DTree(scene);
+      terrainTex.dispose();
+      globeSphereTex.dispose();
       renderer.dispose();
     };
   }, [scenario]);
@@ -1034,8 +1194,8 @@ const Map3DView = forwardRef(function Map3DView(
 
     // A1. Update Sea-Level Water Mesh vertices to match Globe curvature or Flat plane
     const wPos = st.waterGeo.attributes.position;
-    const wSegX = 48;
-    const wSegZ = 40;
+    const wSegX = st.waterSegX || 48;
+    const wSegZ = st.waterSegZ || 40;
     for (let rz = 0; rz <= wSegZ; rz++) {
       for (let cx = 0; cx <= wSegX; cx++) {
         const wIdx = rz * (wSegX + 1) + cx;
@@ -1048,12 +1208,19 @@ const Map3DView = forwardRef(function Map3DView(
     wPos.needsUpdate = true;
     st.waterGeo.computeVertexNormals();
 
-    // A2. Displace 3D Terrain & Sea-Ice vertices onto Curved Globe or Flat Terrain
+    // A2. Displace Adaptive-Density 3D Terrain & Ice-Shelf vertices onto Curved Globe or Flat Terrain
     const posAttr = st.terrainGeo.attributes.position;
-    for (let r = 0; r < H; r++) {
-      const sz = (r / (H - 1) - 0.5) * H;
-      for (let c = 0; c < W; c++) {
-        const sx = (c / (W - 1) - 0.5) * W;
+    const tSegX = st.terrainSegX || W - 1;
+    const tSegZ = st.terrainSegZ || H - 1;
+    for (let rz = 0; rz <= tSegZ; rz++) {
+      const rFrac = rz / tSegZ;
+      const r = Math.min(H - 1, Math.round(rFrac * (H - 1)));
+      const sz = (rFrac - 0.5) * H;
+      for (let cx = 0; cx <= tSegX; cx++) {
+        const cFrac = cx / tSegX;
+        const c = Math.min(W - 1, Math.round(cFrac * (W - 1)));
+        const sx = (cFrac - 0.5) * W;
+        const vIdx = rz * (tSegX + 1) + cx;
         const idx = r * W + c;
         const elevM = elevData[idx] || 0;
         const sType = Math.round(surfData[idx] || 0);
@@ -1074,24 +1241,22 @@ const Map3DView = forwardRef(function Map3DView(
         }
 
         const p3 = flatXZToSceneVec3(sx, sz, yVal, globeMode);
-        posAttr.setXYZ(idx, p3.x, p3.y, p3.z);
+        posAttr.setXYZ(vIdx, p3.x, p3.y, p3.z);
       }
     }
     posAttr.needsUpdate = true;
     st.terrainGeo.computeVertexNormals();
 
-    // B. Paint high-resolution 3D surface texture (Satellite / Terrain / Scientific / Polar Risk Map)
+    // B. Paint Adaptive-Resolution 3D surface texture using pooled offscreen canvas
     const canvas = st.terrainTex.image;
-    const scale = 4;
+    const scale = st.texScale || 4;
     const TW = W * scale;
     const TH = H * scale;
     const ctx = canvas.getContext("2d");
 
-    const cellCanvas = document.createElement("canvas");
-    cellCanvas.width = W;
-    cellCanvas.height = H;
-    const cCtx = cellCanvas.getContext("2d");
-    const imgData = cCtx.createImageData(W, H);
+    const cellCanvas = st.cellCanvas;
+    const cCtx = st.cellCtx;
+    const imgData = st.cellImgData;
     const buf = imgData.data;
 
     for (let r = 0; r < H; r++) {
@@ -1226,10 +1391,13 @@ const Map3DView = forwardRef(function Map3DView(
         buf[p + 3] = 255;
       }
     }
+    // Composite ice-shelf rims, continental coastlines & elevation contours directly into RGBA buffer
+    // (eliminates thousands of individual Canvas2D fillRect calls per texture update on mobile)
+    paintCoastlineAndContoursToBuffer(buf, W, H, surfData, elevData);
     cCtx.putImageData(imgData, 0, 0);
 
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
+    ctx.imageSmoothingQuality = scale <= 2 ? "medium" : "high";
     ctx.drawImage(cellCanvas, 0, 0, TW, TH);
 
     if (basemapStyle === "satellite" && st.gibsImage && mode !== "risk") {
@@ -1237,42 +1405,6 @@ const Map3DView = forwardRef(function Map3DView(
       ctx.globalAlpha = 0.24;
       ctx.drawImage(st.gibsImage, 0, 0, TW, TH);
       ctx.restore();
-    }
-
-    // Crisp topographic elevation contour lines & coastline rim
-    ctx.lineWidth = 1.2;
-    for (let r = 1; r < H - 1; r++) {
-      for (let c = 1; c < W - 1; c++) {
-        const idx = r * W + c;
-        const sType = Math.round(surfData[idx]);
-        const e0 = elevData[idx];
-        const eR = elevData[r * W + (c + 1)];
-        const eD = elevData[(r + 1) * W + c];
-
-        if (
-          sType >= 1 &&
-          (surfData[r * W + (c + 1)] === 0 || surfData[(r + 1) * W + c] === 0)
-        ) {
-          ctx.fillStyle =
-            sType === 3
-              ? "rgba(56, 189, 248, 0.9)"
-              : "rgba(148, 163, 184, 0.85)";
-          ctx.fillRect(c * scale, r * scale, scale, scale);
-        }
-
-        if (sType === 2) {
-          for (const level of [1000, 2000, 2800]) {
-            if (
-              (e0 < level && eR >= level) ||
-              (e0 >= level && eR < level) ||
-              (e0 < level && eD >= level)
-            ) {
-              ctx.fillStyle = "rgba(71, 85, 105, 0.42)";
-              ctx.fillRect(c * scale, r * scale, 2, 2);
-            }
-          }
-        }
-      }
     }
 
     if (showGraticule) {
@@ -1327,13 +1459,14 @@ const Map3DView = forwardRef(function Map3DView(
     const st = threeRef.current;
     if (!st.dynamicGroup || !st.pulseGroup || !scenario) return;
 
+    // Properly dispose old WebGL geometries & materials before rebuilding overlays (prevents mobile VRAM leaks)
+    const disposedDynamic = disposeObject3DTree(st.dynamicGroup);
+    const disposedPulse = disposeObject3DTree(st.pulseGroup);
     while (st.dynamicGroup.children.length > 0) {
-      const obj = st.dynamicGroup.children[0];
-      st.dynamicGroup.remove(obj);
+      st.dynamicGroup.remove(st.dynamicGroup.children[0]);
     }
     while (st.pulseGroup.children.length > 0) {
-      const obj = st.pulseGroup.children[0];
-      st.pulseGroup.remove(obj);
+      st.pulseGroup.remove(st.pulseGroup.children[0]);
     }
     st.shipGroup = null;
     st.shipRadarBar = null;
@@ -1341,6 +1474,17 @@ const Map3DView = forwardRef(function Map3DView(
     st.shipWakeGroup = null;
     st.shipSonarRings = [];
     st.shipLabelEntry = null;
+
+    const activeProfile = getCanvasRenderProfile({
+      viewportWidth: st.viewportW || window.innerWidth || 960,
+      devicePixelRatio: window.devicePixelRatio || 1,
+      isSoftwareGl: st.isSoftwareGl,
+      cameraRadius3d: st.curSpherical?.radius ?? 155,
+    });
+    st.renderProfile = activeProfile;
+
+    let raw3dPolylineVerts = 0;
+    let simp3dPolylineVerts = 0;
 
     const newLabels = [];
     const upVec = new THREE.Vector3(0, 1, 0);
@@ -1353,7 +1497,18 @@ const Map3DView = forwardRef(function Map3DView(
 
     function addLine3D(xyCoords, colorHex, yOffset = 0.45, dashed = false) {
       if (!xyCoords || xyCoords.length < 2) return null;
-      const pts = xyCoords.map(([xm, ym]) =>
+      raw3dPolylineVerts += xyCoords.length;
+      const simplifiedXy =
+        xyCoords.length > 6
+          ? simplifyPolyline2D(
+              xyCoords,
+              activeProfile.polylineToleranceM,
+              activeProfile.isMobile ? 96 : undefined
+            )
+          : xyCoords;
+      simp3dPolylineVerts += simplifiedXy.length;
+
+      const pts = simplifiedXy.map(([xm, ym]) =>
         mapToScene3D(xm, ym, yOffset, globeMode)
       );
       const geo = new THREE.BufferGeometry().setFromPoints(pts);
@@ -1378,19 +1533,46 @@ const Map3DView = forwardRef(function Map3DView(
       colorHex,
       radius = 0.36,
       yOffset = 0.52,
-      inspect = null
+      inspect = null,
+      isSecondary = false
     ) {
       if (!xyCoords || xyCoords.length < 2) return null;
-      const pts = xyCoords.map(([xm, ym]) => {
+      raw3dPolylineVerts += xyCoords.length;
+      const simplifiedXy =
+        xyCoords.length > 4
+          ? simplifyPolyline2D(
+              xyCoords,
+              activeProfile.polylineToleranceM,
+              activeProfile.isMobile ? 64 : 180
+            )
+          : xyCoords;
+      simp3dPolylineVerts += simplifiedXy.length;
+
+      const pts = simplifiedXy.map(([xm, ym]) => {
         const [sx, sz] = mapToSceneXZ(xm, ym);
         return flatXZToSceneVec3(sx, sz, 0.35 + yOffset, globeMode);
       });
+
+      // On mobile viewports, render secondary baselines & iceberg drift trails as lightweight GPU lines
+      if (activeProfile.useLightweightSecondaryLines && isSecondary) {
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        const mat = new THREE.LineBasicMaterial({ color: colorHex });
+        const line = new THREE.Line(geo, mat);
+        if (inspect) line.userData.inspect = inspect;
+        st.dynamicGroup.add(line);
+        return { mesh: line, pts };
+      }
+
       const curve = new THREE.CatmullRomCurve3(pts);
+      const tubularSegments = Math.max(
+        8,
+        Math.min(activeProfile.maxTubeSegments, simplifiedXy.length * 2)
+      );
       const tubeGeo = new THREE.TubeGeometry(
         curve,
-        Math.min(180, xyCoords.length * 2),
+        tubularSegments,
         radius,
-        8,
+        activeProfile.tubeRadialSegments,
         false
       );
       const tubeMat = new THREE.MeshStandardMaterial({
@@ -1842,7 +2024,7 @@ const Map3DView = forwardRef(function Map3DView(
             { label: "Duration", value: `${stMetrics?.hours ?? "—"} h` },
             { label: "Distance", value: `${stMetrics?.distance_km ?? "—"} km` },
           ],
-        });
+        }, true);
       }
 
       if (fcXy && fcXy.length > 1) {
@@ -2421,19 +2603,38 @@ const Map3DView = forwardRef(function Map3DView(
           const histXy = hist.map((pt) =>
             proj4("EPSG:4326", "EPSG:3412", [pt.lon, pt.lat])
           );
-          addRouteRibbon3D(histXy, 0xf59e0b, 0.18, 0.55, {
-            kind: "Tracked Iceberg Multi-Scene Drift Trail",
-            title: `${trk.id || trk.trackId || "TRK"} · ${trk.name || trk.sizeClass || "Iceberg"}`,
-            subtitle: `${hist.length} SAR observations · ${trk.driftSpeedKmDay ?? "—"} km/d`,
-            metrics: [
-              { label: "Size / Class", value: `${trk.sizeClass || "Tracked"} (${trk.lengthM ?? "—"} m)` },
-              { label: "Standoff Buffer", value: `${trk.standoffKm ?? 10} km` },
-            ],
-          });
+          addRouteRibbon3D(
+            histXy,
+            0xf59e0b,
+            0.18,
+            0.55,
+            {
+              kind: "Tracked Iceberg Multi-Scene Drift Trail",
+              title: `${trk.id || trk.trackId || "TRK"} · ${trk.name || trk.sizeClass || "Iceberg"}`,
+              subtitle: `${hist.length} SAR observations · ${trk.driftSpeedKmDay ?? "—"} km/d`,
+              metrics: [
+                { label: "Size / Class", value: `${trk.sizeClass || "Tracked"} (${trk.lengthM ?? "—"} m)` },
+                { label: "Standoff Buffer", value: `${trk.standoffKm ?? 10} km` },
+              ],
+            },
+            true
+          );
         } catch {
           // ignore projection edge cases
         }
       }
+    }
+
+    if (typeof window !== "undefined") {
+      window.__ARGOS_PERF__ = {
+        ...(window.__ARGOS_PERF__ || {}),
+        webglPolylineVerticesRaw: raw3dPolylineVerts,
+        webglPolylineVerticesSimplified: simp3dPolylineVerts,
+        webglDisposedGeometries:
+          (window.__ARGOS_PERF__?.webglDisposedGeometries || 0) +
+          disposedDynamic.geometriesDisposed +
+          disposedPulse.geometriesDisposed,
+      };
     }
 
     st.labels = newLabels;
