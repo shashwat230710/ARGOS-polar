@@ -114,11 +114,30 @@ import {
   type FeedId,
 } from './src/lib/week10to12Engine.ts';
 import { handlePolarApi } from './src/polarEngine.ts';
+import { GoogleGenAI } from '@google/genai';
+import {
+  extractMapsGroundingLinks,
+  formatGeminiUpstreamError,
+  validateAnimateImagePayload,
+} from './src/lib/geminiServerHelpers.ts';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 
 dotenv.config();
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -429,8 +448,9 @@ async function startServer() {
     next();
   });
 
-  // Upload route allows up to 15 MB base64 JSON envelope (validated strictly to <= 10 MB decoded binary)
+  // Upload routes allow larger base64 JSON envelopes while keeping standard API endpoints tight at 2 MB
   app.use('/api/v1/detect/upload', express.json({ limit: '15mb' }));
+  app.use('/api/gemini/animate-image', express.json({ limit: '20mb' }));
   app.use(express.json({ limit: '2mb' }));
 
   // Structured 413/400 error handler for oversized or malformed JSON bodies
@@ -2916,6 +2936,134 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="DATA_SOURCES.md"');
     res.send(md);
+  });
+
+  // ── Gemini Maps Grounding (gemini-4-hydrogen + Google Maps tool) ────────
+  app.post('/api/gemini/maps-grounding', async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets to enable Maps Grounding.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    if (!query || query.length < 3) {
+      res.status(400).json({ error: 'Please enter a geographic or logistics query (at least 3 characters).' });
+      return;
+    }
+
+    const latRaw = typeof body.latitude === 'number' ? body.latitude : Number(body.latitude);
+    const lonRaw = typeof body.longitude === 'number' ? body.longitude : Number(body.longitude);
+    const hasValidCoords =
+      Number.isFinite(latRaw) && Number.isFinite(lonRaw) && latRaw >= -90 && latRaw <= 90 && lonRaw >= -180 && lonRaw <= 180;
+    const latitude = hasValidCoords ? latRaw : -70.77;
+    const longitude = hasValidCoords ? lonRaw : 11.73;
+
+    const modelName = 'gemini-4-hydrogen';
+    try {
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: `You are a polar maritime and Antarctic expedition logistics analyst. Answer concisely with accurate geographic context, port/station distances, and practical operational notes:\n\n${query.slice(0, 600)}`,
+        config: {
+          tools: [{ googleMaps: {} }],
+          toolConfig: {
+            retrievalConfig: {
+              latLng: { latitude, longitude },
+            },
+          },
+        },
+      });
+
+      const groundingMetadata = response.candidates?.[0]?.groundingMetadata;
+      const links = extractMapsGroundingLinks(groundingMetadata?.groundingChunks);
+      const text =
+        typeof response.text === 'string' && response.text.trim().length > 0
+          ? response.text.trim()
+          : 'No grounded geographic summary was returned for this query.';
+
+      res.json({
+        text,
+        links,
+        model: modelName,
+        coordinatesUsed: { latitude, longitude },
+      });
+    } catch (err: unknown) {
+      const formatted = formatGeminiUpstreamError(err, modelName);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // ── Gemini Image-to-Video Animation (gemini-omni-1.2-flash Interactions) ─
+  app.post('/api/gemini/animate-image', async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server. Add a billing-enabled API key in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const validation = validateAnimateImagePayload(req.body);
+    if (!validation.ok || !validation.base64Data || !validation.mimeType || !validation.aspectRatio || !validation.prompt) {
+      res.status(400).json({ error: validation.error || 'Invalid image animation request.' });
+      return;
+    }
+
+    const modelName = 'gemini-omni-1.2-flash';
+    try {
+      const interaction = await ai.interactions.create(
+        {
+          model: modelName,
+          input: [
+            {
+              type: 'image',
+              mime_type: validation.mimeType,
+              data: validation.base64Data,
+            },
+            {
+              type: 'text',
+              text: validation.prompt,
+            },
+          ],
+          response_format: {
+            type: 'video',
+            aspect_ratio: validation.aspectRatio,
+          },
+        },
+        { timeout: 300000 }
+      );
+
+      const rawInteraction = interaction as unknown as {
+        id?: string;
+        outputs?: Array<{ type?: string; data?: string; mime_type?: string }>;
+      };
+      const outputs = Array.isArray(rawInteraction.outputs) ? rawInteraction.outputs : [];
+      const videoOut = outputs.find(
+        (out) => out && out.type === 'video' && typeof out.data === 'string'
+      );
+
+      if (!videoOut || !videoOut.data) {
+        res.status(502).json({
+          error: 'The video generation model returned no video clip. Try a clearer image or simpler motion prompt.',
+        });
+        return;
+      }
+
+      const outMime = videoOut.mime_type || 'video/mp4';
+      res.json({
+        videoDataUrl: `data:${outMime};base64,${videoOut.data}`,
+        mimeType: outMime,
+        aspectRatio: validation.aspectRatio,
+        model: modelName,
+        interactionId: rawInteraction.id ?? null,
+      });
+    } catch (err: unknown) {
+      const formatted = formatGeminiUpstreamError(err, modelName);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
   });
 
   // Original ARGOS PolarRoute DSS API endpoints (/api/*)

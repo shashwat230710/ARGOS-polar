@@ -6,6 +6,7 @@ import React, {
   forwardRef,
 } from "react";
 import * as THREE from "three";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import proj4 from "proj4";
 import { latLngToCell } from "h3-js";
 import { sicRgba, errorRgba, riskRgba } from "./colormap.js";
@@ -15,6 +16,13 @@ import {
   paintCoastlineAndContoursToBuffer,
   disposeObject3DTree,
 } from "./lib/canvasPerfOptimizer";
+import {
+  buildPolarIcebreakerModel,
+  buildAntarcticStationModel,
+  buildTabularIcebergModel,
+  createProceduralIceRoughnessTexture,
+  createRadialContactShadowTexture,
+} from "./lib/polar3dModels";
 
 const R_GLOBE = 215;
 
@@ -89,6 +97,21 @@ const Map3DView = forwardRef(function Map3DView(
   const [hoverTooltip, setHoverTooltip] = useState(null);
   const [gibsStatus, setGibsStatus] = useState("ready");
   const [labelVersion, setLabelVersion] = useState(0);
+  const [hudCollapsed, setHudCollapsed] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      const tag = e.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) {
+        return;
+      }
+      if (e.key === "h" || e.key === "H") {
+        setHudCollapsed((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const threeRef = useRef({
     renderer: null,
@@ -368,22 +391,53 @@ const Map3DView = forwardRef(function Map3DView(
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
       powerPreference: "high-performance",
+      preserveDrawingBuffer: true,
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setSize(width, height);
     renderer.setPixelRatio(renderProfile.pixelRatio);
     container.innerHTML = "";
     container.appendChild(renderer.domElement);
 
-    // Polar Studio Three-Point Illumination
-    const hemiLight = new THREE.HemisphereLight(0xe0f2fe, 0x091326, 1.0);
+    // Procedural IBL Environment for PBR metallic & glacial clearcoat reflections
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const envRenderTarget = pmremGenerator.fromScene(roomEnv, 0.04);
+    scene.environment = envRenderTarget.texture;
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+
+    // Cached procedural surface roughness & radial contact shadow textures (zero external fetches)
+    const iceRoughnessTex = createProceduralIceRoughnessTexture(128);
+    const contactShadowTex = createRadialContactShadowTexture(96);
+    threeRef.current.iceRoughnessTex = iceRoughnessTex;
+    threeRef.current.contactShadowTex = contactShadowTex;
+
+    // Polar Studio Three-Point Illumination (Warm Polar Sun Key + Cool Arctic Sky Fill + Cyan Rim)
+    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x0b162a, 0.88);
     scene.add(hemiLight);
 
-    const sunLight = new THREE.DirectionalLight(0xfffbeb, 1.18);
-    sunLight.position.set(-110, 190, -90);
+    const sunLight = new THREE.DirectionalLight(0xfff6e5, 1.38);
+    sunLight.position.set(-110, 195, -90);
+    if (!isSoftwareGl) {
+      sunLight.castShadow = true;
+      sunLight.shadow.mapSize.set(1024, 1024);
+      sunLight.shadow.camera.near = 20;
+      sunLight.shadow.camera.far = 480;
+      sunLight.shadow.camera.left = -140;
+      sunLight.shadow.camera.right = 140;
+      sunLight.shadow.camera.top = 140;
+      sunLight.shadow.camera.bottom = -140;
+      sunLight.shadow.bias = -0.0004;
+      sunLight.shadow.normalBias = 0.025;
+    }
     scene.add(sunLight);
 
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.45);
+    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.54);
     rimLight.position.set(130, 70, 120);
     scene.add(rimLight);
 
@@ -917,16 +971,22 @@ const Map3DView = forwardRef(function Map3DView(
       animId = requestAnimationFrame(fn);
     };
 
+    let lastFrameTime = performance.now();
+
     const animate = () => {
       if (isDisposed) return;
+      const now = performance.now();
+      const dt = Math.min(Math.max((now - lastFrameTime) / 1000, 0.001), 0.1);
+      lastFrameTime = now;
+
       if (st.paused || pageHidden) {
         scheduleNextFrame(animate);
         return;
       }
-      phase = (phase + 0.022) % 1;
+      phase = (phase + dt * 1.15) % 1;
 
-      // Smoothly damp camera spherical coordinates and target for fluid 60fps globe rotation/zoom
-      const damp = isSoftwareGl ? 0.45 : 0.2;
+      // Frame-rate-independent exponential camera damping (smooth across 60Hz, 120Hz, and software WebGL)
+      const damp = 1 - Math.exp(-(isSoftwareGl ? 11 : 8.5) * dt);
       st.curSpherical.radius +=
         (st.spherical.radius - st.curSpherical.radius) * damp;
       st.curSpherical.phi += (st.spherical.phi - st.curSpherical.phi) * damp;
@@ -947,8 +1007,8 @@ const Map3DView = forwardRef(function Map3DView(
         const [sx, sz] = mapToSceneXZ(tel.x_m, tel.y_m);
         const [nx, nz] = mapToSceneXZ(tel.next_x_m, tel.next_y_m);
         const bobY = Math.sin(phase * Math.PI * 4) * 0.08;
-        const shipPos3D = flatXZToSceneVec3(sx, sz, 1.45 + bobY, st.globeMode);
-        const nextPos3D = flatXZToSceneVec3(nx, nz, 1.45 + bobY, st.globeMode);
+        const shipPos3D = flatXZToSceneVec3(sx, sz, 0.55 + bobY, st.globeMode);
+        const nextPos3D = flatXZToSceneVec3(nx, nz, 0.55 + bobY, st.globeMode);
         st.shipGroup.position.copy(shipPos3D);
         if (shipPos3D.distanceTo(nextPos3D) > 0.005) {
           st.shipGroup.lookAt(nextPos3D);
@@ -1117,6 +1177,9 @@ const Map3DView = forwardRef(function Map3DView(
       window.removeEventListener("pointerup", onPointerUp);
       domElem.removeEventListener("wheel", onWheel);
       domElem.removeEventListener("contextmenu", onContextMenu);
+      envRenderTarget.dispose();
+      iceRoughnessTex?.dispose();
+      contactShadowTex?.dispose();
       disposeObject3DTree(scene);
       terrainTex.dispose();
       globeSphereTex.dispose();
@@ -1786,28 +1849,15 @@ const Map3DView = forwardRef(function Map3DView(
           ],
         };
 
-        const pillarH = isPrimary ? 4.6 : 3.2;
-        const stGroup = new THREE.Group();
+        const pillarH = isPrimary ? 5.9 : 4.2;
+        const stGroup = buildAntarcticStationModel({
+          colorHex,
+          isPrimary,
+          inspectObj,
+          contactShadowTex: st.contactShadowTex || null,
+        });
         stGroup.position.copy(flatXZToSceneVec3(sx, sz, baseY, globeMode));
         orientToGlobeNormal(stGroup, sx, sz);
-
-        const pillarGeo = new THREE.CylinderGeometry(0.26, 0.26, pillarH, 12);
-        const pillarMat = new THREE.MeshStandardMaterial({
-          color: colorHex,
-          emissive: colorHex,
-          emissiveIntensity: 0.65,
-        });
-        const pillar = new THREE.Mesh(pillarGeo, pillarMat);
-        pillar.position.set(0, pillarH / 2, 0);
-        pillar.userData.inspect = inspectObj;
-        stGroup.add(pillar);
-
-        const headGeo = new THREE.SphereGeometry(isPrimary ? 0.9 : 0.65, 16, 16);
-        const head = new THREE.Mesh(headGeo, pillarMat);
-        head.position.set(0, pillarH + 0.35, 0);
-        head.userData.inspect = inspectObj;
-        stGroup.add(head);
-
         st.dynamicGroup.add(stGroup);
 
         if (isPrimary) {
@@ -1897,22 +1947,6 @@ const Map3DView = forwardRef(function Map3DView(
         const bergW = Math.max(1.2, (berg.width_km || 15) / 10);
         const bergH = 1.45;
 
-        const bergGroup = new THREE.Group();
-        bergGroup.position.copy(
-          flatXZToSceneVec3(bx, bz, bergH / 2 + 0.15, globeMode)
-        );
-        orientToGlobeNormal(bergGroup, bx, bz);
-
-        const bergGeo = new THREE.BoxGeometry(bergL, bergH, bergW);
-        const bergMat = new THREE.MeshStandardMaterial({
-          color: 0xe0f2fe,
-          emissive: 0x38bdf8,
-          emissiveIntensity: 0.25,
-          roughness: 0.25,
-        });
-        const bergMesh = new THREE.Mesh(bergGeo, bergMat);
-        bergMesh.rotation.y = 0.45;
-
         const mlC = berg.ml_caution;
         const cShort = mlC?.caution_short || "CAUTION";
         const cPct = mlC?.probability_pct ?? 54;
@@ -1966,8 +2000,22 @@ const Map3DView = forwardRef(function Map3DView(
             },
           ],
         };
-        bergMesh.userData.inspect = inspectBerg;
-        bergGroup.add(bergMesh);
+
+        const bergSeed = String(berg.id || "1")
+          .split("")
+          .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+        const bergGroup = buildTabularIcebergModel({
+          length: bergL,
+          width: bergW,
+          height: bergH,
+          seed: bergSeed,
+          iceRoughnessTex: st.iceRoughnessTex || null,
+          inspectObj: inspectBerg,
+        });
+        bergGroup.position.copy(
+          flatXZToSceneVec3(bx, bz, 0.1, globeMode)
+        );
+        orientToGlobeNormal(bergGroup, bx, bz);
         st.dynamicGroup.add(bergGroup);
 
         const coneRingGeo = new THREE.RingGeometry(
@@ -2115,13 +2163,8 @@ const Map3DView = forwardRef(function Map3DView(
             activeShipTelemetry.next_y_m
           );
 
-          const shipGroup = new THREE.Group();
-          const shipPos3D = flatXZToSceneVec3(sx, sz, 1.45, globeMode);
-          const nextPos3D = flatXZToSceneVec3(nx, nz, 1.45, globeMode);
-          shipGroup.position.copy(shipPos3D);
-          if (shipPos3D.distanceTo(nextPos3D) > 0.01) {
-            shipGroup.lookAt(nextPos3D);
-          }
+          const shipPos3D = flatXZToSceneVec3(sx, sz, 0.55, globeMode);
+          const nextPos3D = flatXZToSceneVec3(nx, nz, 0.55, globeMode);
 
           const shipInspect = {
             kind: "Active Ice-Class Research Vessel",
@@ -2157,145 +2200,19 @@ const Map3DView = forwardRef(function Map3DView(
             ],
           };
 
-          // Enlarged High-Visibility Neon Lime-Chartreuse Icebreaker Hull (2.7x larger for instant recognition)
-          const hullGeo = new THREE.BoxGeometry(3.2, 1.85, 7.6);
-          const hullMat = new THREE.MeshStandardMaterial({
-            color: 0xa3e635,
-            emissive: 0x65a30d,
-            emissiveIntensity: 0.88,
-            roughness: 0.22,
-            metalness: 0.15,
+          const builtShip = buildPolarIcebreakerModel({
+            inspectObj: shipInspect,
+            contactShadowTex: st.contactShadowTex || null,
+            castShadow: !st.isSoftwareGl,
           });
-          const hullMesh = new THREE.Mesh(hullGeo, hullMat);
-          hullMesh.userData.inspect = shipInspect;
-          shipGroup.add(hullMesh);
-
-          // Glowing Neon Ice-Belt Trim Band around Vessel Hull
-          const beltGeo = new THREE.BoxGeometry(3.5, 0.48, 7.85);
-          const beltMat = new THREE.MeshBasicMaterial({
-            color: 0xd9f99d,
-          });
-          const beltMesh = new THREE.Mesh(beltGeo, beltMat);
-          beltMesh.position.set(0, 0.2, 0);
-          beltMesh.userData.inspect = shipInspect;
-          shipGroup.add(beltMesh);
-
-          // Enlarged Reinforced Icebreaker Bow Wedge
-          const bowGeo = new THREE.ConeGeometry(2.35, 3.8, 4);
-          bowGeo.rotateX(Math.PI / 2);
-          bowGeo.rotateZ(Math.PI / 4);
-          const bowMesh = new THREE.Mesh(bowGeo, hullMat);
-          bowMesh.position.set(0, 0.05, 5.15);
-          bowMesh.userData.inspect = shipInspect;
-          shipGroup.add(bowMesh);
-
-          // Multi-Tier High-Contrast White & Electric Cyan Bridge Superstructure
-          const bridgeGeo = new THREE.BoxGeometry(2.45, 1.75, 2.8);
-          const bridgeMat = new THREE.MeshStandardMaterial({
-            color: 0xffffff,
-            emissive: 0x38bdf8,
-            emissiveIntensity: 0.45,
-            roughness: 0.2,
-          });
-          const bridgeMesh = new THREE.Mesh(bridgeGeo, bridgeMat);
-          bridgeMesh.position.set(0, 1.65, 0.2);
-          bridgeMesh.userData.inspect = shipInspect;
-          shipGroup.add(bridgeMesh);
-
-          const upperBridgeGeo = new THREE.BoxGeometry(1.8, 1.15, 1.65);
-          const upperBridgeMat = new THREE.MeshStandardMaterial({
-            color: 0xecfccb,
-            emissive: 0xa3e635,
-            emissiveIntensity: 0.65,
-          });
-          const upperBridgeMesh = new THREE.Mesh(upperBridgeGeo, upperBridgeMat);
-          upperBridgeMesh.position.set(0, 2.95, 0.45);
-          upperBridgeMesh.userData.inspect = shipInspect;
-          shipGroup.add(upperBridgeMesh);
-
-          // Tall Radar Mast + High-Visibility Glowing Beacon Sphere
-          const mastGeo = new THREE.CylinderGeometry(0.18, 0.24, 2.8, 10);
-          const mastMesh = new THREE.Mesh(mastGeo, beltMat);
-          mastMesh.position.set(0, 4.4, 0.45);
-          mastMesh.userData.inspect = shipInspect;
-          shipGroup.add(mastMesh);
-
-          const beaconGeo = new THREE.SphereGeometry(0.78, 16, 16);
-          const beaconMat = new THREE.MeshBasicMaterial({
-            color: 0xfef08a,
-          });
-          const beaconMesh = new THREE.Mesh(beaconGeo, beaconMat);
-          beaconMesh.position.set(0, 5.9, 0.45);
-          beaconMesh.userData.inspect = shipInspect;
-          shipGroup.add(beaconMesh);
-
-          // Vertical Translucent Locator Beam so Ship is Easily Noticeable from Full-Globe Orbit
-          const beamGeo = new THREE.CylinderGeometry(0.15, 0.65, 11.5, 12);
-          const beamMat = new THREE.MeshBasicMaterial({
-            color: 0xa3e635,
-            transparent: true,
-            opacity: 0.42,
-          });
-          const beamMesh = new THREE.Mesh(beamGeo, beamMat);
-          beamMesh.position.set(0, 6.5, 0);
-          beamMesh.userData.inspect = shipInspect;
-          shipGroup.add(beamMesh);
-
-          // Spinning X-Band Marine Radar Scanner Bar atop Mast
-          const radarBarGeo = new THREE.BoxGeometry(2.6, 0.24, 0.38);
-          const radarBarMat = new THREE.MeshBasicMaterial({
-            color: 0x22d3ee,
-          });
-          const radarBarMesh = new THREE.Mesh(radarBarGeo, radarBarMat);
-          radarBarMesh.position.set(0, 5.15, 0.45);
-          shipGroup.add(radarBarMesh);
-          st.shipRadarBar = radarBarMesh;
-
-          // Sweeping Forward Surface Radar Sector Cone ahead of Vessel Bow
-          const radarConeGeo = new THREE.CircleGeometry(
-            10.5,
-            24,
-            Math.PI * 0.34,
-            Math.PI * 0.32
-          );
-          radarConeGeo.rotateX(-Math.PI / 2);
-          const radarConeMat = new THREE.MeshBasicMaterial({
-            color: 0xa3e635,
-            transparent: true,
-            opacity: 0.22,
-            side: THREE.DoubleSide,
-          });
-          const radarConeMesh = new THREE.Mesh(radarConeGeo, radarConeMat);
-          radarConeMesh.position.set(0, -0.75, 4.2);
-          shipGroup.add(radarConeMesh);
-          st.shipRadarCone = radarConeMesh;
-
-          // Animated Kelvin V-Wave & Glowing Stern Foam Wake
-          const wakeGroup = new THREE.Group();
-          const wakeWingMat = new THREE.MeshBasicMaterial({
-            color: 0x22d3ee,
-            transparent: true,
-            opacity: 0.68,
-          });
-          const wakeGeo = new THREE.BoxGeometry(0.38, 0.18, 8.2);
-          const wakePort = new THREE.Mesh(wakeGeo, wakeWingMat);
-          wakePort.position.set(-2.9, -0.72, -6.5);
-          wakePort.rotation.y = 0.28;
-          const wakeStbd = new THREE.Mesh(wakeGeo, wakeWingMat);
-          wakeStbd.position.set(2.9, -0.72, -6.5);
-          wakeStbd.rotation.y = -0.28;
-
-          const sternTrailGeo = new THREE.BoxGeometry(1.6, 0.14, 9.5);
-          const sternTrailMat = new THREE.MeshBasicMaterial({
-            color: 0x10b981,
-            transparent: true,
-            opacity: 0.55,
-          });
-          const sternTrail = new THREE.Mesh(sternTrailGeo, sternTrailMat);
-          sternTrail.position.set(0, -0.76, -8.2);
-          wakeGroup.add(wakePort, wakeStbd, sternTrail);
-          shipGroup.add(wakeGroup);
-          st.shipWakeGroup = wakeGroup;
+          const shipGroup = builtShip.group;
+          shipGroup.position.copy(shipPos3D);
+          if (shipPos3D.distanceTo(nextPos3D) > 0.01) {
+            shipGroup.lookAt(nextPos3D);
+          }
+          st.shipRadarBar = builtShip.radarBar;
+          st.shipRadarCone = builtShip.radarCone;
+          st.shipWakeGroup = builtShip.wakeGroup;
 
           st.dynamicGroup.add(shipGroup);
           st.shipGroup = shipGroup;
@@ -2721,99 +2638,114 @@ const Map3DView = forwardRef(function Map3DView(
         </div>
       )}
 
-      {/* On-Map Destination & 3D Globe Navigation Controls in Bottom-Right */}
-      <div className="dss-map3d-nav-controls">
-        <span className="dss-nav-hint">
-          Left-Drag: Rotate Globe · Right-Drag / Shift: Pan · Scroll: Zoom
-        </span>
-        <div className="dss-nav-btn-group">
-          <button
-            type="button"
-            className={`dss-onmap-dest-btn ${
-              isSelectingDestination ? "active" : ""
-            }`}
-            onClick={() => onToggleSelectDestination?.()}
-            title="Click to place or move a custom destination pin on the map"
-          >
-            {isSelectingDestination
-              ? "Click Map to Place Pin..."
-              : selectedDestination
-              ? "Move Destination Pin"
-              : "Choose Destination"}
-          </button>
-          {selectedDestination && (
-            <button
-              type="button"
-              onClick={() => onClearDestination?.()}
-              title="Clear custom destination pin"
-            >
-              Clear Pin
-            </button>
+      {/* Collapsible On-Map Destination & 3D Globe Navigation Controls (H shortcut) */}
+      <div className={`dss-map3d-nav-controls ${hudCollapsed ? "collapsed" : ""}`}>
+        <div className="dss-nav-hud-bar">
+          {!hudCollapsed && (
+            <span className="dss-nav-hint">
+              Left-Drag: Rotate Globe · Right-Drag / Shift: Pan · Scroll: Zoom
+            </span>
           )}
           <button
             type="button"
-            onClick={() => onToggleGlobeMode?.()}
-            title="Switch between 3D Spherical Globe and 3D Planar Sector"
+            className="dss-hud-collapse-btn"
+            onClick={() => setHudCollapsed((v) => !v)}
+            title="Toggle 3D camera controls (Shortcut: H)"
+            data-testid="toggle-3d-hud"
           >
-            {globeMode ? "3D Globe [ON]" : "3D Sector"}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              threeRef.current.spherical.radius *= 0.82;
-              clampCameraTargets();
-            }}
-            title="Zoom In 3D Camera"
-          >
-            + Zoom
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              threeRef.current.spherical.radius *= 1.22;
-              clampCameraTargets();
-            }}
-            title="Zoom Out 3D Camera"
-          >
-            - Zoom
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              threeRef.current.spherical.theta -= 0.42;
-              clampCameraTargets();
-            }}
-            title="Rotate 3D Globe Counter-Clockwise"
-          >
-            Rotate
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              threeRef.current.spherical.phi =
-                threeRef.current.spherical.phi > 0.42 ? 0.12 : 0.72;
-              clampCameraTargets();
-            }}
-            title="Toggle between oblique 3D horizon tilt and top-down South Polar view"
-          >
-            Tilt
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              threeRef.current.panXZ.x = 0;
-              threeRef.current.panXZ.z = 0;
-              threeRef.current.targetExtraY = 0;
-              threeRef.current.spherical.radius = 158;
-              threeRef.current.spherical.phi = 0.64;
-              threeRef.current.spherical.theta = 0.0;
-              clampCameraTargets();
-            }}
-            title="Reset 3D Globe center pivot and orientation"
-          >
-            Reset
+            {hudCollapsed ? "▴ Show Controls (H)" : "▾ Hide Controls"}
           </button>
         </div>
+        {!hudCollapsed && (
+          <div className="dss-nav-btn-group">
+            <button
+              type="button"
+              className={`dss-onmap-dest-btn ${
+                isSelectingDestination ? "active" : ""
+              }`}
+              onClick={() => onToggleSelectDestination?.()}
+              title="Click to place or move a custom destination pin on the map"
+            >
+              {isSelectingDestination
+                ? "Click Map to Place Pin..."
+                : selectedDestination
+                ? "Move Destination Pin"
+                : "Choose Destination"}
+            </button>
+            {selectedDestination && (
+              <button
+                type="button"
+                onClick={() => onClearDestination?.()}
+                title="Clear custom destination pin"
+              >
+                Clear Pin
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onToggleGlobeMode?.()}
+              title="Switch between 3D Spherical Globe and 3D Planar Sector"
+            >
+              {globeMode ? "3D Globe [ON]" : "3D Sector"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                threeRef.current.spherical.radius *= 0.82;
+                clampCameraTargets();
+              }}
+              title="Zoom In 3D Camera"
+            >
+              + Zoom
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                threeRef.current.spherical.radius *= 1.22;
+                clampCameraTargets();
+              }}
+              title="Zoom Out 3D Camera"
+            >
+              - Zoom
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                threeRef.current.spherical.theta -= 0.42;
+                clampCameraTargets();
+              }}
+              title="Rotate 3D Globe Counter-Clockwise"
+            >
+              Rotate
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                threeRef.current.spherical.phi =
+                  threeRef.current.spherical.phi > 0.42 ? 0.12 : 0.72;
+                clampCameraTargets();
+              }}
+              title="Toggle between oblique 3D horizon tilt and top-down South Polar view"
+            >
+              Tilt
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                threeRef.current.panXZ.x = 0;
+                threeRef.current.panXZ.z = 0;
+                threeRef.current.targetExtraY = 0;
+                threeRef.current.spherical.radius = 158;
+                threeRef.current.spherical.phi = 0.64;
+                threeRef.current.spherical.theta = 0.0;
+                clampCameraTargets();
+              }}
+              title="Reset 3D Globe center pivot and orientation"
+            >
+              Reset
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

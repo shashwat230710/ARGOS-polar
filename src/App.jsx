@@ -30,6 +30,8 @@ import Week9ProductDrawer from "./components/Week9ProductDrawer.jsx";
 import Week10DashboardDrawer from "./components/Week10DashboardDrawer.jsx";
 import Week11ValidationDrawer from "./components/Week11ValidationDrawer.jsx";
 import Week12ReleaseDrawer from "./components/Week12ReleaseDrawer.jsx";
+import GoogleMapsPolarView from "./components/GoogleMapsPolarView";
+import PolarVideoStudioDrawer from "./components/PolarVideoStudioDrawer";
 import { UI_TRANSLATIONS } from "./lib/i18n";
 import {
   VESSEL_PRESETS,
@@ -571,9 +573,18 @@ export default function App() {
   const [showLanding, setShowLanding] = useState(true);
   const activeShipPulseRef = useRef({ idx: 0, telemetry: null });
 
-  // 3D Globe / Map, Satellite/Terrain Basemap, Legend, Search & Destination State
-  const [viewMode, setViewMode] = useState("3d"); // "3d" | "2d"
+  // 3D Globe / Map, Google Maps, Satellite/Terrain Basemap, Legend, Search & Destination State
+  const [viewMode, setViewMode] = useState("3d"); // "3d" | "2d" | "gmaps"
   const [globeMode, setGlobeMode] = useState(true); // Interactive 3D Polar Globe enabled by default
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [videoStudioOpen, setVideoStudioOpen] = useState(false);
+  const [showQuickBar, setShowQuickBar] = useState(true);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener("gmp-quota-exceeded", onQuotaExceeded);
+    return () => window.removeEventListener("gmp-quota-exceeded", onQuotaExceeded);
+  }, []);
   const [basemapStyle, setBasemapStyle] = useState("satellite"); // "satellite" | "terrain" | "scientific"
   const [verticalExaggeration, setVerticalExaggeration] = useState(1.25);
   const [showMapLegend, setShowMapLegend] = useState(false);
@@ -4155,8 +4166,94 @@ export default function App() {
     URL.revokeObjectURL(url);
   }
 
+  const gmapsStations = useMemo(() => {
+    if (!scenario?.stations) return [];
+    return Object.entries(scenario.stations).map(([id, st]) => ({
+      id,
+      name: st.name || id,
+      lat: Number(st.lat),
+      lon: Number(st.lon),
+      country: st.country,
+      elevation_m: st.elevation_m,
+      operator: st.role,
+    }));
+  }, [scenario]);
+
+  const gmapsIcebergs = useMemo(() => {
+    if (!Array.isArray(icebergs)) return [];
+    return icebergs.map((b) => ({
+      id: String(b.id),
+      name: b.name || `Berg ${b.id}`,
+      lat: Number(b.lat),
+      lon: Number(b.lon),
+      length_km: b.length_km,
+      risk_level: b.ml_caution?.caution_short,
+      sector: b.sector,
+    }));
+  }, [icebergs]);
+
+  const gmapsShip = useMemo(() => {
+    if (!activeShipTelemetry) return null;
+    return {
+      name: scenario?.ship?.name || "RV Polar Explorer",
+      lat: Number(activeShipTelemetry.lat),
+      lon: Number(activeShipTelemetry.lon),
+      heading_deg: activeShipTelemetry.cog_deg,
+      speed_kt: activeShipTelemetry.speed_kmh
+        ? activeShipTelemetry.speed_kmh / 1.852
+        : undefined,
+      ice_class: scenario?.ship?.ice_class || "PC5",
+    };
+  }, [activeShipTelemetry, scenario]);
+
+  const gmapsRoutePath = useMemo(() => {
+    const xy = routeData?.forecast_aware?.xy;
+    if (!Array.isArray(xy) || xy.length < 2) return [];
+    const pts = [];
+    const step = Math.max(1, Math.floor(xy.length / 80));
+    for (let i = 0; i < xy.length; i += step) {
+      const [xm, ym] = xy[i];
+      try {
+        const [lon, lat] = proj4("EPSG:3412", "EPSG:4326", [xm, ym]);
+        if (Number.isFinite(lat) && Number.isFinite(lon)) {
+          pts.push({ lat, lng: lon });
+        }
+      } catch {
+        // ignore out-of-bounds projection point
+      }
+    }
+    const last = xy[xy.length - 1];
+    if (last) {
+      try {
+        const [lon, lat] = proj4("EPSG:3412", "EPSG:4326", last);
+        if (Number.isFinite(lat) && Number.isFinite(lon)) {
+          pts.push({ lat, lng: lon });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return pts;
+  }, [routeData]);
+
   return (
     <>
+      {gmpQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{" "}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{" "}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
       {showLanding && (
         <LandingPage
           scenario={scenario}
@@ -4503,6 +4600,30 @@ export default function App() {
 
           <button
             type="button"
+            className={`dss-video-trigger ${videoStudioOpen ? "active" : ""}`}
+            onClick={() => setVideoStudioOpen(true)}
+            title="Animate polar expedition photos or map frames into 16:9 / 9:16 video"
+            data-testid="open-video-studio"
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="2" y="4" width="20" height="16" rx="2" />
+              <polygon points="10 9 15 12 10 15 10 9" />
+            </svg>
+            <span>Photo → Video</span>
+          </button>
+
+          <button
+            type="button"
             className={`dss-guide-trigger ${drawer === "guide" ? "active" : ""}`}
             onClick={() => setDrawer(drawer === "guide" ? null : "guide")}
           >
@@ -4525,6 +4646,62 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {!showLanding && showQuickBar && (
+        <div className="dss-quick-bar" role="region" aria-label="Quick workflow actions" data-testid="quick-action-bar">
+          <span className="dss-quick-bar-label">Quick Actions</span>
+          <div className="dss-quick-bar-items">
+            <button
+              type="button"
+              className={`dss-quick-btn ${viewMode === "3d" && globeMode ? "active" : ""}`}
+              onClick={() => {
+                setViewMode("3d");
+                setGlobeMode(true);
+              }}
+            >
+              3D Polar Globe
+            </button>
+            <button
+              type="button"
+              className={`dss-quick-btn ${viewMode === "gmaps" ? "active" : ""}`}
+              onClick={() => setViewMode("gmaps")}
+              data-testid="quick-google-maps"
+            >
+              Google Maps &amp; Intel
+            </button>
+            <button
+              type="button"
+              className={`dss-quick-btn ${drawer === "week2" ? "active" : ""}`}
+              onClick={() => selectDrawerFromMenu("week2")}
+            >
+              SAR Radar Scan
+            </button>
+            <button
+              type="button"
+              className="dss-quick-btn"
+              onClick={() => setVideoStudioOpen(true)}
+            >
+              Animate Photo → Video
+            </button>
+            <button
+              type="button"
+              className="dss-quick-btn"
+              onClick={handleExportEcdisGeoJson}
+            >
+              Export ECDIS GeoJSON
+            </button>
+          </div>
+          <button
+            type="button"
+            className="dss-quick-dismiss"
+            onClick={() => setShowQuickBar(false)}
+            title="Dismiss Quick Actions bar"
+            aria-label="Dismiss Quick Actions bar"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="dss-toast-error">
@@ -5006,41 +5183,52 @@ export default function App() {
               >
                 2D Chart
               </button>
+              <button
+                type="button"
+                className={`dss-ctrl-btn dss-ctrl-btn-gmaps ${viewMode === "gmaps" ? "active" : ""}`}
+                onClick={() => setViewMode("gmaps")}
+                title="Live Google Maps Satellite & Gemini Maps Grounding Intelligence"
+                data-testid="viewmode-gmaps"
+              >
+                Google Maps
+              </button>
             </div>
 
-            {/* 2. Satellite / Terrain DEM / Scientific View Selector */}
-            <div className="dss-ctrl-group" role="group" aria-label="Satellite or Terrain Imagery Mode">
-              <button
-                type="button"
-                className={`dss-ctrl-btn ${
-                  basemapStyle === "satellite" ? "active" : ""
-                }`}
-                onClick={() => setBasemapStyle("satellite")}
-                title="Sentinel-2 / NASA MODIS & GIBS True-Color Satellite View"
-              >
-                Satellite
-              </button>
-              <button
-                type="button"
-                className={`dss-ctrl-btn ${
-                  basemapStyle === "terrain" ? "active" : ""
-                }`}
-                onClick={() => setBasemapStyle("terrain")}
-                title="BedMachine v3 / REMA 3D Hypsometric Elevation & IBCSO Bathymetry"
-              >
-                Terrain DEM
-              </button>
-              <button
-                type="button"
-                className={`dss-ctrl-btn ${
-                  basemapStyle === "scientific" ? "active" : ""
-                }`}
-                onClick={() => setBasemapStyle("scientific")}
-                title="High-Contrast Scientific NSIDC Sea-Ice Concentration Raster"
-              >
-                Scientific SIC
-              </button>
-            </div>
+            {/* 2. Satellite / Terrain DEM / Scientific View Selector (3D/2D modes) */}
+            {viewMode !== "gmaps" && (
+              <div className="dss-ctrl-group" role="group" aria-label="Satellite or Terrain Imagery Mode">
+                <button
+                  type="button"
+                  className={`dss-ctrl-btn ${
+                    basemapStyle === "satellite" ? "active" : ""
+                  }`}
+                  onClick={() => setBasemapStyle("satellite")}
+                  title="Sentinel-2 / NASA MODIS & GIBS True-Color Satellite View"
+                >
+                  Satellite
+                </button>
+                <button
+                  type="button"
+                  className={`dss-ctrl-btn ${
+                    basemapStyle === "terrain" ? "active" : ""
+                  }`}
+                  onClick={() => setBasemapStyle("terrain")}
+                  title="BedMachine v3 / REMA 3D Hypsometric Elevation & IBCSO Bathymetry"
+                >
+                  Terrain DEM
+                </button>
+                <button
+                  type="button"
+                  className={`dss-ctrl-btn ${
+                    basemapStyle === "scientific" ? "active" : ""
+                  }`}
+                  onClick={() => setBasemapStyle("scientific")}
+                  title="High-Contrast Scientific NSIDC Sea-Ice Concentration Raster"
+                >
+                  Scientific SIC
+                </button>
+              </div>
+            )}
 
             {/* 3. Location Search & Navigation Input */}
             <div className="dss-search-wrap">
@@ -5338,7 +5526,7 @@ export default function App() {
           )}
 
           {/* Top-Right ML Iceberg Drift Forecast Hazard Notification Component */}
-          {showHazardNotification && mlRouteHazardAlerts.length > 0 && (() => {
+          {viewMode !== "gmaps" && showHazardNotification && mlRouteHazardAlerts.length > 0 && (() => {
             const safeIdx = Math.min(
               activeHazardIdx,
               mlRouteHazardAlerts.length - 1
@@ -5553,6 +5741,15 @@ export default function App() {
               onInspectFeature={(info) => setSelectedTarget(info)}
               probeTextRef={probeTextRef}
               paused={showLanding}
+            />
+          )}
+
+          {viewMode === "gmaps" && (
+            <GoogleMapsPolarView
+              stations={gmapsStations}
+              icebergs={gmapsIcebergs}
+              ship={gmapsShip}
+              routePath={gmapsRoutePath}
             />
           )}
 
@@ -8117,6 +8314,10 @@ export default function App() {
           </div>
         </div>
       )}
+      <PolarVideoStudioDrawer
+        open={videoStudioOpen}
+        onClose={() => setVideoStudioOpen(false)}
+      />
     </div>
     </>
   );
