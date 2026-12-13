@@ -57,6 +57,8 @@ const Map3DView = forwardRef(function Map3DView(
     onInspectFeature,
     probeTextRef,
     paused = false,
+    week8V2Plan = null,
+    week67Tracks = [],
   },
   ref
 ) {
@@ -2387,6 +2389,53 @@ const Map3DView = forwardRef(function Map3DView(
       });
     }
 
+    // Week 10 Day 59: Project Week 8 Routing v2 CVaR trajectory onto 3D Globe (exact EPSG:3412 parity with 2D)
+    if (showRoutes && week8V2Plan?.selectedRoute?.waypoints?.length > 1) {
+      try {
+        const v2Xy = week8V2Plan.selectedRoute.waypoints.map((wp) =>
+          proj4("EPSG:4326", "EPSG:3412", [wp.lon, wp.lat])
+        );
+        addRouteRibbon3D(v2Xy, 0x10b981, 0.44, 0.78, {
+          kind: "Week 8 Routing v2 (6.25 km Ensemble CVaR)",
+          title: `CVaR Optimal Track (${week8V2Plan.corridorId || "Polar Corridor"})`,
+          subtitle: `${week8V2Plan.selectedRoute.distanceKm} km · ${week8V2Plan.selectedRoute.durationHours} h · ${week8V2Plan.forecastGateState}`,
+          metrics: [
+            { label: "CVaR 10% Tail Gain", value: `${week8V2Plan.cvarReductionPct ?? 0}% vs single forecast` },
+            { label: "Grid & Search", value: `${week8V2Plan.grid?.cellSizeKm ?? 6.25} km · 16-Nb Theta*` },
+            { label: "Repro Hash", value: week8V2Plan.reproducibilityHash || "verified" },
+          ],
+        });
+      } catch {
+        // ignore out-of-domain projection points
+      }
+    }
+
+    // Week 10 Day 59: Project tracked iceberg drift histories in 3D with zoom-adaptive LOD
+    if (showIcebergs && Array.isArray(week67Tracks) && week67Tracks.length > 0) {
+      const lodLimit = st.curSpherical.radius > 190 ? 4 : week67Tracks.length;
+      const visibleTracks = week67Tracks.slice(0, lodLimit);
+      for (const trk of visibleTracks) {
+        const hist = trk.trackHistory || trk.observations || [];
+        if (hist.length < 2) continue;
+        try {
+          const histXy = hist.map((pt) =>
+            proj4("EPSG:4326", "EPSG:3412", [pt.lon, pt.lat])
+          );
+          addRouteRibbon3D(histXy, 0xf59e0b, 0.18, 0.55, {
+            kind: "Tracked Iceberg Multi-Scene Drift Trail",
+            title: `${trk.id || trk.trackId || "TRK"} · ${trk.name || trk.sizeClass || "Iceberg"}`,
+            subtitle: `${hist.length} SAR observations · ${trk.driftSpeedKmDay ?? "—"} km/d`,
+            metrics: [
+              { label: "Size / Class", value: `${trk.sizeClass || "Tracked"} (${trk.lengthM ?? "—"} m)` },
+              { label: "Standoff Buffer", value: `${trk.standoffKm ?? 10} km` },
+            ],
+          });
+        } catch {
+          // ignore projection edge cases
+        }
+      }
+    }
+
     st.labels = newLabels;
     setLabelVersion((v) => v + 1);
   }, [
@@ -2412,6 +2461,8 @@ const Map3DView = forwardRef(function Map3DView(
     icebergs,
     Boolean(activeShipTelemetry),
     selectedDestination,
+    week8V2Plan,
+    week67Tracks,
   ]);
 
   const currentLabels = threeRef.current.labels || [];

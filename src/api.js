@@ -1,4 +1,31 @@
-const API = "";
+function resolveApiBaseUrl() {
+  const configured = (
+    (typeof import.meta !== "undefined" && import.meta.env?.VITE_API_BASE_URL) ||
+    ""
+  ).replace(/\/+$/, "");
+  if (!configured) return "";
+  if (typeof window !== "undefined") {
+    const { origin, hostname } = window.location;
+    // Our Express + Vite full-stack server hosts /api/* on the same origin in dev & Cloud Run.
+    if (
+      configured !== origin &&
+      (hostname === "localhost" ||
+        hostname === "127.0.0.1" ||
+        hostname.endsWith(".run.app") ||
+        configured.includes("argos-six-pied.vercel.app"))
+    ) {
+      return "";
+    }
+  }
+  return configured;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
+
+export function apiUrl(path) {
+  return `${API_BASE_URL}${path}`;
+}
+
 let useInBrowserEngine = false;
 let enginePromise = null;
 
@@ -24,7 +51,7 @@ export async function getJSON(path, opts) {
     return runLocalEngine(path, opts);
   }
   try {
-    const r = await fetch(API + path, opts);
+    const r = await fetch(apiUrl(path), opts);
     if (!r.ok) {
       if (r.status === 404 || r.status === 405 || r.status >= 500) {
         useInBrowserEngine = true;

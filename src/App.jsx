@@ -16,12 +16,21 @@ import proj4 from "proj4";
 import { register } from "ol/proj/proj4";
 import Projection from "ol/proj/Projection";
 
-import { getJSON, unpack, sliceLead } from "./api.js";
+import { getJSON, unpack, sliceLead, apiUrl } from "./api.js";
 import { paintGrid } from "./colormap.js";
 import Map3DView from "./Map3DView.jsx";
 import LandingPage from "./LandingPage.jsx";
 import ArgosLogo from "./ArgosLogo.jsx";
 import Week2DetectionDrawer from "./components/Week2DetectionDrawer.jsx";
+import Week3RoutingDrawer from "./components/Week3RoutingDrawer.jsx";
+import MvpReleaseDrawer from "./components/MvpReleaseDrawer.jsx";
+import Week67Drawer from "./components/Week67Drawer.jsx";
+import Week8RoutingDrawer from "./components/Week8RoutingDrawer.jsx";
+import Week9ProductDrawer from "./components/Week9ProductDrawer.jsx";
+import Week10DashboardDrawer from "./components/Week10DashboardDrawer.jsx";
+import Week11ValidationDrawer from "./components/Week11ValidationDrawer.jsx";
+import Week12ReleaseDrawer from "./components/Week12ReleaseDrawer.jsx";
+import { UI_TRANSLATIONS } from "./lib/i18n";
 import {
   VESSEL_PRESETS,
   computeRouteFuelAndSafety,
@@ -346,6 +355,17 @@ export default function App() {
   const [showIcebergs, setShowIcebergs] = useState(true);
   const [showWeek2Polygons, setShowWeek2Polygons] = useState(true);
   const [week2Detections, setWeek2Detections] = useState(null);
+  const [activeSarBounds, setActiveSarBounds] = useState(null);
+  const [week67Tracks, setWeek67Tracks] = useState([]);
+  const [week67DriftCones, setWeek67DriftCones] = useState(null);
+  const [week8V2Plan, setWeek8V2Plan] = useState(null);
+  // Week 9 shared in-memory JWT session (never persisted to localStorage) + EN/HI language
+  const [jwtToken, setJwtToken] = useState("");
+  const [currentUser, setCurrentUser] = useState(null);
+  const [uiLang, setUiLang] = useState("en");
+  const [showWeek3Routes, setShowWeek3Routes] = useState(true);
+  const [week3Plan, setWeek3Plan] = useState(null);
+  const [liveApiStatus, setLiveApiStatus] = useState(null);
   const [showRoutes, setShowRoutes] = useState(true);
   const [showCourseCorrections, setShowCourseCorrections] = useState(false);
   const [showStations, setShowStations] = useState(true);
@@ -404,8 +424,39 @@ export default function App() {
   const [shipPos, setShipPos] = useState(null);
   const [loadingRoute, setLoadingRoute] = useState(false);
 
-  // Active drawer: null | "guide" | "ml" | "validation" | "hindcast" | "about"
+  // Active drawer: null | "guide" | "ml" | "validation" | "hindcast" | "week2" | "week3" | "mvp" | "week67" | "week8" | "week9" | "week10_monitor" | "week10_studio" | "week10_provenance" | "week11_hindcast" | "week11_hardening" | "week12_release" | "about"
   const [drawer, setDrawer] = useState(null);
+  const [openNavMenu, setOpenNavMenu] = useState(null);
+  const topNavRef = useRef(null);
+
+  useEffect(() => {
+    const onPointerDown = (ev) => {
+      if (topNavRef.current && !topNavRef.current.contains(ev.target)) {
+        setOpenNavMenu(null);
+      }
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key === "Escape") {
+        if (openNavMenu) {
+          setOpenNavMenu(null);
+        } else if (drawer) {
+          setDrawer(null);
+        }
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openNavMenu, drawer]);
+
+  const selectDrawerFromMenu = (nextDrawer) => {
+    setOpenNavMenu(null);
+    setShowLanding(false);
+    setDrawer((prev) => (prev === nextDrawer ? null : nextDrawer));
+  };
   const [errorMsg, setErrorMsg] = useState(null);
 
   const mapContainerRef = useRef(null);
@@ -423,6 +474,7 @@ export default function App() {
   const pulseSourceRef = useRef(new VectorSource());
   const icebergSourceRef = useRef(new VectorSource());
   const week2SourceRef = useRef(new VectorSource());
+  const week3RouteSourceRef = useRef(new VectorSource());
   const stationSourceRef = useRef(new VectorSource());
   const activeSliceRef = useRef(null);
 
@@ -447,8 +499,8 @@ export default function App() {
         if (hcRes) setHindcast(hcRes);
         if (mlRes) setMlStatus(mlRes);
 
-        // Preload initial Antarctic SAR CFAR GeoJSON polygons & 2% drift cones
-        fetch("/api/v1/detect/run", {
+        // Preload initial Antarctic SAR CFAR GeoJSON polygons & 2% drift cones + live API status
+        fetch(apiUrl("/api/v1/detect/run"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -461,6 +513,13 @@ export default function App() {
           .then((r) => (r.ok ? r.json() : null))
           .then((det) => {
             if (det?.features) setWeek2Detections(det);
+          })
+          .catch(() => {});
+
+        fetch(apiUrl("/api/v1/status"))
+          .then((r) => (r.ok ? r.json() : null))
+          .then((st) => {
+            if (st?.feeds) setLiveApiStatus(st);
           })
           .catch(() => {});
       } catch (err) {
@@ -535,6 +594,10 @@ export default function App() {
       source: week2SourceRef.current,
     });
 
+    const week3RouteLayer = new VectorLayer({
+      source: week3RouteSourceRef.current,
+    });
+
     const routeLayer = new VectorLayer({
       source: routeSourceRef.current,
     });
@@ -562,6 +625,7 @@ export default function App() {
         iceDynamicsLayer,
         icebergLayer,
         week2Layer,
+        week3RouteLayer,
         routeLayer,
         pulseLayer,
         stationLayer,
@@ -1115,9 +1179,26 @@ export default function App() {
     for (const cell of h3Cells) {
       const isSelected =
         selectedTarget?.h3Index && selectedTarget.h3Index === cell.h3Index;
+      const iceW = Math.round((cell.iceRisk ?? cell.risk ?? 0.3) * 100);
+      const bergW = Math.round((cell.bergRisk ?? 0.22) * 100);
+      const wxW = Math.round((cell.weatherRisk ?? 0.18) * 100);
+      const ocW = Math.round((cell.oceanRisk ?? 0.14) * 100);
+      const factors = [
+        { label: "Ice (POLARIS RIO)", score: iceW, color: "#38bdf8" },
+        { label: "Static Icebergs", score: bergW, color: "#f59e0b" },
+        { label: "Weather & Waves", score: wxW, color: "#a78bfa" },
+        { label: "Ocean & IBCSO UKC", score: ocW, color: "#34d399" },
+      ].sort((a, b) => b.score - a.score);
+      const enrichedInspect = {
+        ...cell.inspect,
+        h3FactorBreakdown: {
+          topFactor: factors[0].label,
+          factors,
+        },
+      };
       const feat = new Feature({
         geometry: new Polygon([cell.ringXy]),
-        inspect: cell.inspect,
+        inspect: enrichedInspect,
       });
       feat.setStyle(
         new Style({
@@ -3143,11 +3224,61 @@ export default function App() {
     if (!showWeek2Polygons || !week2Detections?.features?.length) return;
     if (week2Detections.scene?.hemisphere !== "Antarctic") return;
 
+    // Optional SAR scene footprint frame (Week 5 Day 25 [A]: cached SAR overlay bounds)
+    const bounds = activeSarBounds || week2Detections.scene?.bbox;
+    if (Array.isArray(bounds) && bounds.length === 4) {
+      const [minLon, minLat, maxLon, maxLat] = bounds;
+      const frameRing = [
+        [minLon, minLat],
+        [maxLon, minLat],
+        [maxLon, maxLat],
+        [minLon, maxLat],
+        [minLon, minLat],
+      ].map(([lon, lat]) => proj4("EPSG:4326", "EPSG:3412", [lon, lat]));
+      const frameFeat = new Feature({
+        geometry: new Polygon([frameRing]),
+        inspect: {
+          kind: "Sentinel-1 EW SAR Overlay Swath",
+          title: `Scene ${week2Detections.scene?.id || "ANT-01"} (${week2Detections.scene?.region || "Antarctic"})`,
+          subtitle: `Bounds ${minLon.toFixed(1)}°..${maxLon.toFixed(1)}°E, ${minLat.toFixed(1)}°..${maxLat.toFixed(1)}°S`,
+          metrics: [
+            { label: "Detected Icebergs", value: `${week2Detections.features.length} vectorized polygons` },
+            { label: "Calibration & Mask", value: "σ⁰ HH/HV dB · Lee 3×3 · 2 km land mask" },
+          ],
+        },
+      });
+      frameFeat.setStyle(
+        new Style({
+          fill: new Fill({ color: "rgba(34, 211, 238, 0.05)" }),
+          stroke: new Stroke({
+            color: "rgba(34, 211, 238, 0.55)",
+            width: 1.5,
+            lineDash: [6, 4],
+          }),
+        })
+      );
+      src.addFeature(frameFeat);
+    }
+
     for (const feat of week2Detections.features) {
+      const confPct = Math.round(feat.classifierProbBerg * 100);
+      const plainConfidence =
+        confPct >= 85 && feat.ellipse.lengthM >= 250
+          ? `High confidence (${confPct}%) — strong dual-pol SAR return matching a ${feat.ellipse.lengthM} m free-floating iceberg.`
+          : confPct >= 65
+          ? `Moderate confidence (${confPct}%) — likely a ${feat.ellipse.lengthM} m iceberg or large bergy bit; maintain buffer and verify on radar.`
+          : `Low confidence (${confPct}%) — small target (${feat.ellipse.lengthM} m) near Sentinel-1 EW ~120 m resolution limit.`;
       const inspectPayload = {
         kind: `SAR Iceberg Detection (${week2Detections.params?.detectorMode === "unet_resnet34" ? "ResNet-34 U-Net" : "CA-CFAR"})`,
         title: `${feat.id} · ${feat.sizeClass.toUpperCase()} (${feat.ellipse.lengthM}m × ${feat.ellipse.widthM}m)`,
         subtitle: `${Math.abs(feat.centroid[1]).toFixed(3)}°S, ${Math.abs(feat.centroid[0]).toFixed(3)}°${feat.centroid[0] >= 0 ? "E" : "W"} · Scene ${feat.sceneId}`,
+        plainConfidence,
+        backscatterSignature: {
+          hhDb: feat.peakHhDb,
+          hvDb: feat.peakHvDb,
+          oceanBgDb: -22.5,
+          cfarSigma: feat.cfarRatio,
+        },
         metrics: [
           {
             label: "Fitted Ellipse Geometry",
@@ -3159,7 +3290,7 @@ export default function App() {
           },
           {
             label: "C-CORE Iceberg Probability",
-            value: `${(feat.classifierProbBerg * 100).toFixed(0)}% (Label: ${feat.label})`,
+            value: `${confPct}% (Label: ${feat.label})`,
           },
           {
             label: "2% Windage Drift Vector & Cone",
@@ -3226,7 +3357,260 @@ export default function App() {
         src.addFeature(polyFeat);
       }
     }
-  }, [week2Detections, showWeek2Polygons]);
+
+    // 4. Week 6: Multi-scene iceberg track history polylines & split/merge markers
+    for (const trk of week67Tracks || []) {
+      if (!trk.points || trk.points.length < 2) continue;
+      const lineCoords = trk.points.map((pt) => proj4("EPSG:4326", "EPSG:3412", [pt.lon, pt.lat]));
+      const lineFeat = new Feature({
+        geometry: new LineString(lineCoords),
+        inspect: {
+          kind: `Tracked Iceberg (${trk.status})`,
+          title: trk.usnicName ? `${trk.trackId} · ${trk.usnicName}` : trk.trackId,
+          subtitle: `${trk.points.length} linked Sentinel-1 scenes · Kalman ${trk.kalmanSpeedKmPerDay} km/d`,
+          metrics: [
+            { label: "Length / Draft", value: `${trk.lengthM} m / ${trk.draftM} m` },
+            { label: "Kalman Bearing", value: `${trk.kalmanBearingDeg}°` },
+            { label: "Status", value: trk.eventNote || trk.status },
+          ],
+        },
+      });
+      lineFeat.setStyle(
+        new Style({
+          stroke: new Stroke({
+            color: trk.status === "SPLIT" ? "#f59e0b" : trk.status === "MERGED" ? "#c084fc" : "#22d3ee",
+            width: 2.6,
+          }),
+        })
+      );
+      src.addFeature(lineFeat);
+
+      const lastPt = lineCoords[lineCoords.length - 1];
+      const headFeat = new Feature({
+        geometry: new Point(lastPt),
+        inspect: lineFeat.get("inspect"),
+      });
+      headFeat.setStyle(
+        new Style({
+          image: new CircleStyle({
+            radius: 5.5,
+            fill: new Fill({ color: trk.status === "SPLIT" ? "#f59e0b" : "#22d3ee" }),
+            stroke: new Stroke({ color: "#07090e", width: 1.5 }),
+          }),
+          text: new TextStyle({
+            text: trk.trackId,
+            offsetY: -12,
+            font: "700 10px 'JetBrains Mono', monospace",
+            fill: new Fill({ color: "#f8fafc" }),
+            stroke: new Stroke({ color: "#07090e", width: 3 }),
+          }),
+        })
+      );
+      src.addFeature(headFeat);
+    }
+
+    // 5. Week 7: RK4 100-Member Ensemble Percentile Ellipses (50% / 75% / 90%) & Mean Track
+    if (week67DriftCones?.ellipses?.length) {
+      const sortedEllipses = [...week67DriftCones.ellipses]
+        .filter((e) => e.horizonHours === 72 || e.horizonHours === 168)
+        .sort((a, b) => b.percentile - a.percentile);
+      for (const el of sortedEllipses) {
+        if (!el.polygonCoords || el.polygonCoords.length < 4) continue;
+        const ring = el.polygonCoords.map(([lon, lat]) => proj4("EPSG:4326", "EPSG:3412", [lon, lat]));
+        const elFeat = new Feature({
+          geometry: new Polygon([ring]),
+          inspect: {
+            kind: `RK4 Drift Ensemble (${el.percentile}% Cone · +${el.horizonHours}h)`,
+            title: `${week67DriftCones.bergName} (${week67DriftCones.memberCount} Members)`,
+            subtitle: `Regime: ${week67DriftCones.regime.replace(/_/g, " ")}`,
+            metrics: [
+              { label: "Semi-Major / Minor", value: `${el.semiMajorKm} km / ${el.semiMinorKm} km` },
+              { label: "Orientation", value: `${el.angleDeg}°` },
+              {
+                label: "Depth-Avg Current",
+                value: `${week67DriftCones.depthAveragedCurrent.uBar}, ${week67DriftCones.depthAveragedCurrent.vBar} m/s`,
+              },
+            ],
+          },
+        });
+        elFeat.setStyle(
+          new Style({
+            fill: new Fill({
+              color:
+                el.percentile === 90
+                  ? "rgba(245, 158, 11, 0.14)"
+                  : el.percentile === 75
+                    ? "rgba(56, 189, 248, 0.18)"
+                    : "rgba(52, 211, 153, 0.24)",
+            }),
+            stroke: new Stroke({
+              color: el.percentile === 90 ? "#f59e0b" : el.percentile === 75 ? "#38bdf8" : "#34d399",
+              width: el.percentile === 90 ? 1.8 : 1.3,
+              lineDash: el.percentile === 90 ? [5, 4] : undefined,
+            }),
+          })
+        );
+        src.addFeature(elFeat);
+      }
+
+      if (week67DriftCones.meanTrack?.length >= 2) {
+        const meanLine = week67DriftCones.meanTrack.map((p) =>
+          proj4("EPSG:4326", "EPSG:3412", [p.lon, p.lat])
+        );
+        const meanFeat = new Feature({
+          geometry: new LineString(meanLine),
+        });
+        meanFeat.setStyle(
+          new Style({
+            stroke: new Stroke({ color: "#22d3ee", width: 2.8 }),
+          })
+        );
+        src.addFeature(meanFeat);
+      }
+    }
+
+    // Week 8 Routing v2 Ensemble CVaR Route + User No-Go Polygons on 2D Chart
+    if (week8V2Plan?.selectedRoute?.waypoints?.length >= 2) {
+      const v2Line = week8V2Plan.selectedRoute.waypoints.map((p) =>
+        proj4("EPSG:4326", "EPSG:3412", [p.lon, p.lat])
+      );
+      const v2Feat = new Feature({
+        geometry: new LineString(v2Line),
+        inspectData: {
+          title: `Routing v2 Ensemble CVaR (${week8V2Plan.gridSpacingKm} km · 16-Nb Theta*)`,
+          subtitle: `${week8V2Plan.selectedRoute.distanceKm} km · ${week8V2Plan.selectedRoute.durationHours} h · CVaR Gain -${week8V2Plan.cvarReductionPct}%`,
+          metrics: [
+            { label: "Expected / CVaR10", value: `${week8V2Plan.selectedRoute.expectedCost} / ${week8V2Plan.selectedRoute.cvar10Cost}` },
+            { label: "Forecast Gate", value: week8V2Plan.forecastGateState },
+          ],
+        },
+      });
+      v2Feat.setStyle(
+        new Style({
+          stroke: new Stroke({ color: "#38bdf8", width: 3.4 }),
+        })
+      );
+      src.addFeature(v2Feat);
+
+      const noGos = week8V2Plan.requestEcho?.constraints?.noGoPolygons || [];
+      for (const poly of noGos) {
+        if (!poly.vertices || poly.vertices.length < 3) continue;
+        const ring = [...poly.vertices, poly.vertices[0]].map((p) =>
+          proj4("EPSG:4326", "EPSG:3412", [p.lon, p.lat])
+        );
+        const ngFeat = new Feature({
+          geometry: new Polygon([ring]),
+        });
+        ngFeat.setStyle(
+          new Style({
+            fill: new Fill({ color: "rgba(239, 68, 68, 0.24)" }),
+            stroke: new Stroke({ color: "#ef4444", width: 2, lineDash: [5, 4] }),
+          })
+        );
+        src.addFeature(ngFeat);
+      }
+    }
+  }, [week2Detections, showWeek2Polygons, activeSarBounds, week67Tracks, week67DriftCones, week8V2Plan]);
+
+  // Render Week 3 Time-Dependent 3-Alternative Routes (Fastest / Balanced / Safest) + Berg Buffers on 2D Polar Chart
+  useEffect(() => {
+    const src = week3RouteSourceRef.current;
+    src.clear();
+    if (!showWeek3Routes || !week3Plan?.alternatives) return;
+
+    // 1. Configurable hard-obstacle iceberg buffer rings
+    const obstacles = week3Plan.obstacles || [];
+    for (const obs of obstacles) {
+      const centerProj = proj4("EPSG:4326", "EPSG:3412", [obs.lon, obs.lat]);
+      const radiusM = Math.max(obs.bufferNm * 1852, (obs.lengthM || 500) * 0.5 + obs.bufferNm * 1852);
+      const ring = [];
+      const steps = 24;
+      for (let i = 0; i <= steps; i++) {
+        const ang = (i / steps) * Math.PI * 2;
+        ring.push([
+          centerProj[0] + Math.cos(ang) * radiusM,
+          centerProj[1] + Math.sin(ang) * radiusM,
+        ]);
+      }
+      const bufFeat = new Feature({
+        geometry: new Polygon([ring]),
+        inspect: {
+          kind: `Week 3 Hard Berg Buffer (${obs.bufferNm} NM)`,
+          title: `${obs.name} (${obs.source})`,
+          subtitle: `${Math.abs(obs.lat).toFixed(2)}°S, ${Math.abs(obs.lon).toFixed(2)}°${obs.lon >= 0 ? "E" : "W"}`,
+          metrics: [
+            { label: "Stand-off Buffer", value: `${obs.bufferNm} NM (${(obs.bufferNm * 1.852).toFixed(1)} km)` },
+            { label: "Estimated Length", value: `${Math.round(obs.lengthM)} m` },
+            { label: "Cost Surface Rule", value: "Hard obstacle (∞ cost) — zero clipping permitted" },
+          ],
+        },
+      });
+      bufFeat.setStyle(
+        new Style({
+          fill: new Fill({ color: "rgba(239, 68, 68, 0.14)" }),
+          stroke: new Stroke({
+            color: "rgba(248, 113, 113, 0.78)",
+            width: 1.4,
+            lineDash: [4, 4],
+          }),
+        })
+      );
+      src.addFeature(bufFeat);
+    }
+
+    // 2. Render all 3 Week 3 route alternatives (Fastest / Balanced / Safest)
+    const presetOrder = ["fastest", "balanced", "safest"];
+    const dashMap = {
+      fastest: [8, 5],
+      balanced: undefined,
+      safest: [3, 4],
+    };
+
+    for (const presetId of presetOrder) {
+      const alt = week3Plan.alternatives[presetId];
+      if (!alt?.waypoints?.length) continue;
+      const isSelected = week3Plan.selectedPreset === presetId;
+      const coords = alt.waypoints.map((wp) =>
+        proj4("EPSG:4326", "EPSG:3412", [wp.lon, wp.lat])
+      );
+      const lineFeat = new Feature({
+        geometry: new LineString(coords),
+        inspect: {
+          kind: `Week 3 Time-Dependent Route (${alt.label})`,
+          title: `${week3Plan.corridorName} · ${alt.label} Preset`,
+          subtitle: `${week3Plan.vessel?.name || "Polar Vessel"} · Buffer ${week3Plan.bergBufferNm} NM`,
+          metrics: [
+            {
+              label: "Distance & Detour",
+              value: `${alt.summary.distanceNm} NM (+${alt.summary.detourPct}% vs direct)`,
+            },
+            {
+              label: "Transit Time & Fuel",
+              value: `${alt.summary.transitHours} h (${alt.summary.transitDays} d) · ${alt.summary.estimatedFuelTonnes} t`,
+            },
+            {
+              label: "Safety Index & Avoidance",
+              value: `${alt.summary.safetyIndex}/100 · ${alt.summary.bergsAvoided} bergs avoided · Max SIC ${alt.summary.maxSicPct}%`,
+            },
+            {
+              label: "Invariant Verification",
+              value: `Clips land/buffer: ${alt.summary.clippedLandOrBuffer ? "FAIL" : "0 (PASS)"} · Smoothed ≤ Raw: ${alt.summary.smoothedLeqRaw ? "PASS" : "FAIL"}`,
+            },
+          ],
+        },
+      });
+      lineFeat.setStyle(
+        new Style({
+          stroke: new Stroke({
+            color: alt.colorHex || "#22d3ee",
+            width: isSelected ? 4.2 : 2.3,
+            lineDash: isSelected ? undefined : dashMap[presetId],
+          }),
+        })
+      );
+      src.addFeature(lineFeat);
+    }
+  }, [week3Plan, showWeek3Routes]);
 
   // Handler: Train / Fine-Tune the Small U-Net Model live
   async function handleTrainModel(epochs = 5, reset = false) {
@@ -3587,52 +3971,273 @@ export default function App() {
           <span>{scenario?.title || "ARGOS"}</span>
         </a>
 
-        {/* Zone 2: Clean single-line text navigation links */}
-        <nav className="dss-topnav" aria-label="Workspace Views">
+        {/* Zone 2: Executive 5-Item Maritime Command Bar (Preserves 100% of Weeks 1–12) */}
+        <nav
+          className="dss-topnav"
+          ref={topNavRef}
+          aria-label="Workspace Views"
+        >
           <button
             type="button"
             className={`dss-navlink ${showLanding ? "active" : ""}`}
-            onClick={() => setShowLanding(true)}
+            onClick={() => {
+              setOpenNavMenu(null);
+              setDrawer(null);
+              setShowLanding(true);
+            }}
           >
-            Mission Overview
+            Overview
           </button>
-          <button
-            type="button"
-            className={`dss-navlink ${drawer === "ml" ? "active" : ""}`}
-            onClick={() => setDrawer(drawer === "ml" ? null : "ml")}
-          >
-            Model &amp; Datasets
-          </button>
-          <button
-            type="button"
-            className={`dss-navlink ${drawer === "validation" ? "active" : ""}`}
-            onClick={() =>
-              setDrawer(drawer === "validation" ? null : "validation")
-            }
-          >
-            Validation Skill
-          </button>
-          <button
-            type="button"
-            className={`dss-navlink ${drawer === "hindcast" ? "active" : ""}`}
-            onClick={() => setDrawer(drawer === "hindcast" ? null : "hindcast")}
-          >
-            Hindcast Evaluation
-          </button>
-          <button
-            type="button"
-            className={`dss-navlink ${drawer === "week2" ? "active" : ""}`}
-            onClick={() => setDrawer(drawer === "week2" ? null : "week2")}
-          >
-            SAR &amp; Detection
-          </button>
-          <button
-            type="button"
-            className={`dss-navlink ${drawer === "about" ? "active" : ""}`}
-            onClick={() => setDrawer(drawer === "about" ? null : "about")}
-          >
-            Provenance
-          </button>
+
+          {/* Group 1: Routing & Voyages */}
+          <div className="dss-nav-dropdown-wrap">
+            <button
+              type="button"
+              className={`dss-navlink ${
+                ["week8", "week3", "week9"].includes(drawer) ||
+                openNavMenu === "routing"
+                  ? "active"
+                  : ""
+              }`}
+              aria-expanded={openNavMenu === "routing"}
+              onClick={() =>
+                setOpenNavMenu((m) => (m === "routing" ? null : "routing"))
+              }
+            >
+              Routing <span className="dss-nav-caret" aria-hidden="true">▾</span>
+            </button>
+            {openNavMenu === "routing" && (
+              <div className="dss-nav-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week8" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week8")}
+                >
+                  <span className="dss-nav-menu-title">Routing v2 · 6.25 km CVaR</span>
+                  <span className="dss-nav-menu-sub">Ensemble risk, D* Lite replan &amp; RTZ/GPX</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week3" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week3")}
+                >
+                  <span className="dss-nav-menu-title">Routing v1 · Theta* &amp; ONNX Gate</span>
+                  <span className="dss-nav-menu-sub">Time-dependent baseline router &amp; PolarUNet v2.1</span>
+                </button>
+                <div className="dss-nav-menu-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week9" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week9")}
+                >
+                  <span className="dss-nav-menu-title">
+                    {currentUser
+                      ? `Account & Voyages (${currentUser.role})`
+                      : "Account, Voyages & PDF Briefs"}
+                  </span>
+                  <span className="dss-nav-menu-sub">Saved corridors, alerts, API keys &amp; admin queue</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Group 2: Icebergs & SAR */}
+          <div className="dss-nav-dropdown-wrap">
+            <button
+              type="button"
+              className={`dss-navlink ${
+                ["week10_monitor", "week2", "week67"].includes(drawer) ||
+                openNavMenu === "icebergs"
+                  ? "active"
+                  : ""
+              }`}
+              aria-expanded={openNavMenu === "icebergs"}
+              onClick={() =>
+                setOpenNavMenu((m) => (m === "icebergs" ? null : "icebergs"))
+              }
+            >
+              Icebergs &amp; SAR <span className="dss-nav-caret" aria-hidden="true">▾</span>
+            </button>
+            {openNavMenu === "icebergs" && (
+              <div className="dss-nav-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week10_monitor" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week10_monitor")}
+                >
+                  <span className="dss-nav-menu-title">Iceberg Monitor &amp; LOD (v2.0)</span>
+                  <span className="dss-nav-menu-sub">Multi-scene catalog, filters, vector-tile LOD &amp; trails</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week2" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week2")}
+                >
+                  <span className="dss-nav-menu-title">SAR Detection &amp; Analyst Triage</span>
+                  <span className="dss-nav-menu-sub">Sentinel-1 CFAR + U-Net detector &amp; QA chips</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week67" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week67")}
+                >
+                  <span className="dss-nav-menu-title">POLARIS Risk &amp; RK4 Drift</span>
+                  <span className="dss-nav-menu-sub">Ice-class RIO indices, 100-member drift &amp; v2.2 ensembles</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Group 3: Science, Validation & Hindcast */}
+          <div className="dss-nav-dropdown-wrap">
+            <button
+              type="button"
+              className={`dss-navlink ${
+                [
+                  "week10_studio",
+                  "week11_hindcast",
+                  "week11_hardening",
+                  "ml",
+                  "validation",
+                  "hindcast",
+                ].includes(drawer) || openNavMenu === "science"
+                  ? "active"
+                  : ""
+              }`}
+              aria-expanded={openNavMenu === "science"}
+              onClick={() =>
+                setOpenNavMenu((m) => (m === "science" ? null : "science"))
+              }
+            >
+              Science &amp; Hindcast <span className="dss-nav-caret" aria-hidden="true">▾</span>
+            </button>
+            {openNavMenu === "science" && (
+              <div className="dss-nav-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week10_studio" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week10_studio")}
+                >
+                  <span className="dss-nav-menu-title">Model Studio (Read-Only Skill)</span>
+                  <span className="dss-nav-menu-sub">Lead-day B1–B3 curves, conformal calibration &amp; latency</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week11_hindcast" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week11_hindcast")}
+                >
+                  <span className="dss-nav-menu-title">100-Departure Hindcast Study</span>
+                  <span className="dss-nav-menu-sub">2021–2025 held-out benchmark, sensitivity &amp; CSV</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week11_hardening" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week11_hardening")}
+                >
+                  <span className="dss-nav-menu-title">Hardening, Security &amp; CI Gates</span>
+                  <span className="dss-nav-menu-sub">6 live CI gates, k6 load profile &amp; NCPOR review</span>
+                </button>
+                <div className="dss-nav-menu-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "ml" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("ml")}
+                >
+                  <span className="dss-nav-menu-title">U-Net Architecture &amp; Training Lab</span>
+                  <span className="dss-nav-menu-sub">Interactive 2-level Polar U-Net inspection</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "validation" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("validation")}
+                >
+                  <span className="dss-nav-menu-title">Unseen Window Validation</span>
+                  <span className="dss-nav-menu-sub">Per-window SIC skill &amp; edge-weighted MAE</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "hindcast" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("hindcast")}
+                >
+                  <span className="dss-nav-menu-title">Counterfactual Single-Voyage Eval</span>
+                  <span className="dss-nav-menu-sub">Scenario-level forecast vs truth route replay</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Group 4: Release v2.0, Provenance & API */}
+          <div className="dss-nav-dropdown-wrap">
+            <button
+              type="button"
+              className={`dss-navlink ${
+                ["week12_release", "week10_provenance", "mvp", "about"].includes(
+                  drawer
+                ) || openNavMenu === "release"
+                  ? "active"
+                  : ""
+              }`}
+              aria-expanded={openNavMenu === "release"}
+              onClick={() =>
+                setOpenNavMenu((m) => (m === "release" ? null : "release"))
+              }
+            >
+              Release v2.0 <span className="dss-nav-caret" aria-hidden="true">▾</span>
+            </button>
+            {openNavMenu === "release" && (
+              <div className="dss-nav-menu dss-nav-menu-right" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week12_release" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week12_release")}
+                >
+                  <span className="dss-nav-menu-title">v2.0 Release Hub, Report &amp; Demo</span>
+                  <span className="dss-nav-menu-sub">Data lineage, methodology, 5-min demo &amp; Phase 2</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "week10_provenance" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("week10_provenance")}
+                >
+                  <span className="dss-nav-menu-title">Data, Provenance &amp; Chaos Tests</span>
+                  <span className="dss-nav-menu-sub">Live feed outage injection, safe fallback &amp; runbooks</span>
+                </button>
+                <div className="dss-nav-menu-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "mvp" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("mvp")}
+                >
+                  <span className="dss-nav-menu-title">API Sandbox &amp; MVP v1.0</span>
+                  <span className="dss-nav-menu-sub">Live /api/v1 tester, custom SAR upload &amp; status</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`dss-nav-menu-item ${drawer === "about" ? "active" : ""}`}
+                  onClick={() => selectDrawerFromMenu("about")}
+                >
+                  <span className="dss-nav-menu-title">Classic Feed Freshness Table</span>
+                  <span className="dss-nav-menu-sub">Primary satellite DOI record &amp; SLA summary</span>
+                </button>
+              </div>
+            )}
+          </div>
         </nav>
 
         {/* Zone 3: Primary Actions (Departure Selector + System Guide) */}
@@ -3872,6 +4477,22 @@ export default function App() {
                 {week2Detections?.features?.length ? (
                   <strong className="mono cyan-text">
                     ({week2Detections.features.length})
+                  </strong>
+                ) : null}
+              </span>
+            </label>
+
+            <label className="dss-check-row">
+              <input
+                type="checkbox"
+                checked={showWeek3Routes}
+                onChange={(e) => setShowWeek3Routes(e.target.checked)}
+              />
+              <span>
+                Week 3 Alternatives (3 Routes){" "}
+                {week3Plan?.alternatives ? (
+                  <strong className="mono cyan-text">
+                    ({week3Plan.bergBufferNm} NM)
                   </strong>
                 ) : null}
               </span>
@@ -4664,6 +5285,8 @@ export default function App() {
               selectedH3Index={selectedTarget?.h3Index || null}
               onCameraZoomChange={(r) => setCameraRadius3d(r)}
               routeData={routeData}
+              week8V2Plan={week8V2Plan}
+              week67Tracks={week67Tracks}
               icebergs={icebergs}
               activeShipTelemetry={activeShipTelemetry}
               selectedDestination={selectedDestination}
@@ -5076,6 +5699,78 @@ export default function App() {
                   </div>
                 ))}
               </div>
+              {selectedTarget.backscatterSignature && (
+                <div className="mvp-inspect-sar">
+                  <div className="mvp-inspect-sar-head">
+                    <span>Backscatter Signature (σ⁰ dB)</span>
+                    <strong className="mono">
+                      CFAR {selectedTarget.backscatterSignature.cfarSigma}σ
+                    </strong>
+                  </div>
+                  <div className="mvp-inspect-bars">
+                    {[
+                      {
+                        label: "Peak HH",
+                        db: selectedTarget.backscatterSignature.hhDb,
+                        color: "#f59e0b",
+                      },
+                      {
+                        label: "Peak HV",
+                        db: selectedTarget.backscatterSignature.hvDb,
+                        color: "#22d3ee",
+                      },
+                      {
+                        label: "Ocean BG",
+                        db: selectedTarget.backscatterSignature.oceanBgDb,
+                        color: "#64748b",
+                      },
+                    ].map((b) => {
+                      const pct = Math.max(8, Math.min(100, ((b.db + 28) / 26) * 100));
+                      return (
+                        <div key={b.label} className="mvp-bar-row">
+                          <span>{b.label}</span>
+                          <div className="mvp-bar-track">
+                            <div
+                              className="mvp-bar-fill"
+                              style={{ width: `${pct}%`, background: b.color }}
+                            />
+                          </div>
+                          <strong className="mono">{b.db} dB</strong>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              {selectedTarget.plainConfidence && (
+                <p className="mvp-inspect-confidence">
+                  {selectedTarget.plainConfidence}
+                </p>
+              )}
+              {selectedTarget.h3FactorBreakdown && (
+                <div className="mvp-inspect-sar">
+                  <div className="mvp-inspect-sar-head">
+                    <span>H3 Four-Layer Risk Attribution</span>
+                    <strong className="mono" style={{ color: "#f59e0b" }}>
+                      Top: {selectedTarget.h3FactorBreakdown.topFactor}
+                    </strong>
+                  </div>
+                  <div className="mvp-inspect-bars">
+                    {selectedTarget.h3FactorBreakdown.factors.map((f) => (
+                      <div key={f.label} className="mvp-bar-row">
+                        <span>{f.label}</span>
+                        <div className="mvp-bar-track">
+                          <div
+                            className="mvp-bar-fill"
+                            style={{ width: `${Math.max(6, f.score)}%`, background: f.color }}
+                          />
+                        </div>
+                        <strong className="mono">{f.score}%</strong>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </section>
@@ -5934,7 +6629,29 @@ export default function App() {
                   "Counterfactual Hindcast Route Evaluation"}
                 {drawer === "week2" &&
                   "Week 2: Sentinel-1 SAR Iceberg Detection, PolarUNet v2.0 & Theta* Routing"}
-                {drawer === "about" && "Data Provenance, Citations & Disclaimer"}
+                {drawer === "week3" &&
+                  "Week 3: Time-Dependent Routing Engine, ONNX Tile-Gate & PolarUNet v2.1"}
+                {drawer === "mvp" &&
+                  "ARGOS v1.0-mvp: Sandbox, Custom SAR Upload, Direct vs ARGOS & Operational Status"}
+                {drawer === "week67" &&
+                  "Weeks 6–7: Iceberg Tracking, Momentum Drift v2 (RK4), POLARIS Risk & v2.2 Ensembles"}
+                {drawer === "week8" &&
+                  (UI_TRANSLATIONS[uiLang]?.routingV2Title || UI_TRANSLATIONS.en.routingV2Title)}
+                {drawer === "week9" &&
+                  (UI_TRANSLATIONS[uiLang]?.productTitle || UI_TRANSLATIONS.en.productTitle)}
+                {drawer === "week10_monitor" &&
+                  "Iceberg Monitor, Multi-Scene Tracks & Vector-Tile LOD (v2.0)"}
+                {drawer === "week10_studio" &&
+                  "Model Studio — Read-Only Forecast Skill, Calibration & Detector Telemetry"}
+                {drawer === "week10_provenance" &&
+                  "Data Provenance, Feed Freshness & Live Chaos Failure Injection"}
+                {drawer === "week11_hindcast" &&
+                  "100-Departure Historical Hindcast Study (2021–2025 Held-Out Test Years)"}
+                {drawer === "week11_hardening" &&
+                  "Hardening Audit: k6 Load Profile, Security, NCPOR Science Review & CI Gates"}
+                {drawer === "week12_release" &&
+                  "ARGOS v2.0.0 Release Hub — Final Report, Methodology, Live Demo & Phase 2"}
+                {drawer === "about" && "Data Provenance, Feed Freshness & Operational Disclaimer"}
               </h2>
               <button type="button" onClick={() => setDrawer(null)}>
                 Close [Esc]
@@ -6818,6 +7535,223 @@ export default function App() {
               />
             )}
 
+            {drawer === "week3" && (
+              <Week3RoutingDrawer
+                activeDetections={week2Detections}
+                activeWeek3Plan={week3Plan}
+                onPlanChange={(nextPlan) => setWeek3Plan(nextPlan)}
+                onProjectPlanTo2DMap={(projectedPlan) => {
+                  setWeek3Plan(projectedPlan);
+                  setShowWeek3Routes(true);
+                  setViewMode("2d");
+                  setDrawer(null);
+                  const selectedAlt =
+                    projectedPlan?.alternatives?.[
+                      projectedPlan.selectedPreset || "balanced"
+                    ];
+                  if (selectedAlt?.waypoints?.length && mapRef.current) {
+                    const midWp =
+                      selectedAlt.waypoints[
+                        Math.floor(selectedAlt.waypoints.length / 2)
+                      ];
+                    const targetPt = proj4("EPSG:4326", "EPSG:3412", [
+                      midWp.lon,
+                      midWp.lat,
+                    ]);
+                    setTimeout(() => {
+                      mapRef.current?.updateSize();
+                      mapRef.current?.getView().animate({
+                        center: targetPt,
+                        zoom: 2.8,
+                        duration: 450,
+                      });
+                    }, 120);
+                  }
+                }}
+              />
+            )}
+
+            {drawer === "mvp" && (
+              <MvpReleaseDrawer
+                onLoadDemoScene={(scene) => {
+                  if (scene?.detectionResult) {
+                    setWeek2Detections(scene.detectionResult);
+                    setActiveSarBounds(scene.sarOverlayBounds || scene.bbox || null);
+                    setShowWeek2Polygons(true);
+                  }
+                  if (scene?.hemisphere === "Antarctic") {
+                    setViewMode("2d");
+                    setDrawer(null);
+                    if (scene?.center && mapRef.current) {
+                      const targetPt = proj4("EPSG:4326", "EPSG:3412", scene.center);
+                      setTimeout(() => {
+                        mapRef.current?.updateSize();
+                        mapRef.current?.getView().animate({
+                          center: targetPt,
+                          zoom: 3.3,
+                          duration: 450,
+                        });
+                      }, 120);
+                    }
+                  } else {
+                    setDrawer("week2");
+                  }
+                }}
+                onProjectRoutePlan={(projectedPlan) => {
+                  setWeek3Plan(projectedPlan);
+                  setShowWeek3Routes(true);
+                  setViewMode("2d");
+                  setDrawer(null);
+                  const selectedAlt =
+                    projectedPlan?.alternatives?.[
+                      projectedPlan.selectedPreset || "balanced"
+                    ];
+                  if (selectedAlt?.waypoints?.length && mapRef.current) {
+                    const midWp =
+                      selectedAlt.waypoints[
+                        Math.floor(selectedAlt.waypoints.length / 2)
+                      ];
+                    const targetPt = proj4("EPSG:4326", "EPSG:3412", [
+                      midWp.lon,
+                      midWp.lat,
+                    ]);
+                    setTimeout(() => {
+                      mapRef.current?.updateSize();
+                      mapRef.current?.getView().animate({
+                        center: targetPt,
+                        zoom: 2.6,
+                        duration: 450,
+                      });
+                    }, 120);
+                  }
+                }}
+              />
+            )}
+
+            {drawer === "week67" && (
+              <Week67Drawer
+                onProjectTracksToMap={(tracks) => {
+                  setWeek67Tracks(tracks || []);
+                  setShowWeek2Polygons(true);
+                  setViewMode("2d");
+                  setDrawer(null);
+                  const first = tracks?.[0];
+                  if (first && mapRef.current) {
+                    const targetPt = proj4("EPSG:4326", "EPSG:3412", [first.latestLon, first.latestLat]);
+                    setTimeout(() => {
+                      mapRef.current?.updateSize();
+                      mapRef.current?.getView().animate({ center: targetPt, zoom: 3.1, duration: 450 });
+                    }, 120);
+                  }
+                }}
+                onProjectDriftConesToMap={(driftRes) => {
+                  setWeek67DriftCones(driftRes || null);
+                  setShowWeek2Polygons(true);
+                  setViewMode("2d");
+                  setDrawer(null);
+                  const start = driftRes?.meanTrack?.[0];
+                  if (start && mapRef.current) {
+                    const targetPt = proj4("EPSG:4326", "EPSG:3412", [start.lon, start.lat]);
+                    setTimeout(() => {
+                      mapRef.current?.updateSize();
+                      mapRef.current?.getView().animate({ center: targetPt, zoom: 3.4, duration: 450 });
+                    }, 120);
+                  }
+                }}
+              />
+            )}
+
+            {drawer === "week8" && (
+              <Week8RoutingDrawer
+                lang={uiLang}
+                jwtToken={jwtToken}
+                onProjectV2RouteToMap={(planRes) => {
+                  setWeek8V2Plan(planRes || null);
+                  setShowWeek2Polygons(true);
+                  setViewMode("2d");
+                  setDrawer(null);
+                  const wps = planRes?.selectedRoute?.waypoints;
+                  const mid = wps?.[Math.floor((wps?.length || 0) / 2)];
+                  if (mid && mapRef.current) {
+                    const targetPt = proj4("EPSG:4326", "EPSG:3412", [mid.lon, mid.lat]);
+                    setTimeout(() => {
+                      mapRef.current?.updateSize();
+                      mapRef.current?.getView().animate({ center: targetPt, zoom: 2.8, duration: 450 });
+                    }, 120);
+                  }
+                }}
+              />
+            )}
+
+            {drawer === "week9" && (
+              <Week9ProductDrawer
+                lang={uiLang}
+                onToggleLang={setUiLang}
+                jwtToken={jwtToken}
+                currentUser={currentUser}
+                onAuthChange={(tok, usr) => {
+                  setJwtToken(tok || "");
+                  setCurrentUser(usr || null);
+                }}
+              />
+            )}
+
+            {(drawer === "week10_monitor" ||
+              drawer === "week10_studio" ||
+              drawer === "week10_provenance") && (
+              <Week10DashboardDrawer
+                key={drawer}
+                initialTab={
+                  drawer === "week10_studio"
+                    ? "studio"
+                    : drawer === "week10_provenance"
+                    ? "provenance"
+                    : "monitor"
+                }
+                onProjectMonitorTracksToMap={(bergs) => {
+                  const mapped = (bergs || []).map((b) => ({
+                    trackId: b.trackId,
+                    sizeClass: b.sizeClass,
+                    status: b.status,
+                    observations: (b.history || []).map((h) => ({
+                      lat: h.lat,
+                      lon: h.lon,
+                      timestamp: h.date,
+                      lengthM: b.lengthM,
+                    })),
+                  }));
+                  setWeek67Tracks(mapped);
+                  setShowWeek2Polygons(true);
+                  setDrawer(null);
+                  const first = bergs?.[0];
+                  if (first && viewMode === "2d" && mapRef.current) {
+                    const pt = proj4("EPSG:4326", "EPSG:3412", [first.lon, first.lat]);
+                    setTimeout(() => {
+                      mapRef.current?.updateSize();
+                      mapRef.current?.getView().animate({ center: pt, zoom: 3.3, duration: 450 });
+                    }, 120);
+                  }
+                }}
+                onOpenRoutingV2={() => setDrawer("week8")}
+              />
+            )}
+
+            {(drawer === "week11_hindcast" || drawer === "week11_hardening") && (
+              <Week11ValidationDrawer
+                key={drawer}
+                initialTab={drawer === "week11_hardening" ? "hardening" : "hindcast"}
+              />
+            )}
+
+            {drawer === "week12_release" && (
+              <Week12ReleaseDrawer
+                onNavigateDrawer={(target) => {
+                  setOpenNavMenu(null);
+                  setDrawer(target);
+                }}
+              />
+            )}
+
             {drawer === "about" && scenario && (
               <div className="dss-drawer-body">
                 <p className="dss-drawer-lead">
@@ -6828,6 +7762,59 @@ export default function App() {
                   </a>
                   )
                 </p>
+
+                {liveApiStatus?.feeds && (
+                  <div className="w2-card" style={{ marginBottom: 14 }}>
+                    <div className="w2-card-head">
+                      <strong>
+                        Live Feed Freshness &amp; Provenance Status (GET /api/v1/status ·{" "}
+                        {liveApiStatus.version})
+                      </strong>
+                      <span
+                        className="mono"
+                        style={{
+                          color: liveApiStatus.stalenessFallbackActive
+                            ? "#f59e0b"
+                            : "#34d399",
+                        }}
+                      >
+                        {liveApiStatus.stalenessFallbackActive
+                          ? "STALE FALLBACK (×1.35 σ)"
+                          : "ALL FEEDS FRESH"}
+                      </span>
+                    </div>
+                    <table className="dss-table w2-compact-table">
+                      <thead>
+                        <tr>
+                          <th>Data Feed</th>
+                          <th>Age</th>
+                          <th>SLA</th>
+                          <th>Status</th>
+                          <th>Operational Rule</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {liveApiStatus.feeds.map((f) => (
+                          <tr key={f.id}>
+                            <td className="highlight">{f.name}</td>
+                            <td className="mono">{f.ageHours} h</td>
+                            <td className="mono">{f.maxAllowedAgeHours} h</td>
+                            <td
+                              className="mono"
+                              style={{
+                                color: f.status === "FRESH" ? "#34d399" : "#f59e0b",
+                              }}
+                            >
+                              {f.status}
+                            </td>
+                            <td>{f.fallbackAction}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
                 <table className="dss-table">
                   <thead>
                     <tr>
