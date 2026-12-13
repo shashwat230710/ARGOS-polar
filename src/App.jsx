@@ -46,6 +46,10 @@ import {
   simplifyGeoJsonIceShelves,
   getZoomSimplificationBucket,
 } from "./lib/canvasPerfOptimizer";
+import {
+  buildEcdisNavigationGeoJson,
+  formatEcdisFilename,
+} from "./lib/ecdisGeoJsonExporter";
 
 const EPSG_3412 =
   "+proj=stere +lat_0=-90 +lat_ts=-70 +lon_0=0 +x_0=0 +y_0=0 +a=6378273 +b=6356889.449 +units=m +no_defs";
@@ -4069,6 +4073,62 @@ export default function App() {
   const modelSummary = mlStatus?.model || scenario?.ml_summary;
   const datasetsList = mlStatus?.datasets || scenario?.datasets || [];
 
+  const [ecdisExportFeedback, setEcdisExportFeedback] = useState(null);
+  const ecdisFeedbackTimerRef = useRef(null);
+
+  // Export active ship route, waypoints, own-ship fix, and detected icebergs as offline ECDIS GeoJSON (RFC 7946 / WGS84)
+  function handleExportEcdisGeoJson() {
+    const corridorLabel = customDestination?.name || leg;
+    const geojson = buildEcdisNavigationGeoJson({
+      corridorId: corridorLabel,
+      forecastDateD0: date,
+      vesselName: scenario?.ship?.name || "RV Polar Explorer",
+      vesselIceClass: vesselProfile?.code || "PC6",
+      riskWeightLambda: wRisk,
+      projectXyToLonLat: (xy) => proj4("EPSG:3412", "EPSG:4326", [xy[0], xy[1]]),
+      forecastAwareRoute: routeData?.forecast_aware || null,
+      week8SelectedRoute: week8V2Plan?.selectedRoute
+        ? {
+            ...week8V2Plan.selectedRoute,
+            corridorId: week8V2Plan.corridorId,
+          }
+        : null,
+      baselineRoute: routeData?.static || null,
+      activeShip: activeShipTelemetry || null,
+      trackedIcebergs: icebergs || [],
+      sarDetections: week2Detections || null,
+    });
+
+    const filename = formatEcdisFilename(corridorLabel, date);
+    const jsonStr = JSON.stringify(geojson, null, 2);
+    const blob = new Blob([jsonStr], {
+      type: "application/geo+json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    if (typeof window !== "undefined") {
+      window.__ARGOS_LAST_ECDIS_EXPORT__ = {
+        filename,
+        featureCounts: geojson.properties.featureCounts,
+        bbox: geojson.bbox || null,
+      };
+    }
+
+    const total = geojson.properties.featureCounts.total;
+    setEcdisExportFeedback(`Exported ${total} features (.geojson)`);
+    clearTimeout(ecdisFeedbackTimerRef.current);
+    ecdisFeedbackTimerRef.current = setTimeout(() => {
+      setEcdisExportFeedback(null);
+    }, 3500);
+  }
+
   // Export active A* route waypoints as CSV manifest
   function handleExportWaypointsCsv() {
     const wps = fcMetrics?.waypoints || [];
@@ -5127,6 +5187,16 @@ export default function App() {
                   ⚠ ML Alert ({mlRouteHazardAlerts[0].ml_hazard_prob_pct}%)
                 </button>
               )}
+              <button
+                type="button"
+                className="dss-ctrl-btn"
+                onClick={handleExportEcdisGeoJson}
+                disabled={!routeData && !icebergs?.length && !week2Detections?.features?.length}
+                aria-label="Export ECDIS GeoJSON"
+                title="Download active ship route and detected icebergs as RFC 7946 GeoJSON for offline ECDIS navigation"
+              >
+                {ecdisExportFeedback ? "✓ ECDIS" : "ECDIS"}
+              </button>
               <button
                 type="button"
                 className={`dss-ctrl-btn ${showMapLegend ? "active" : ""}`}
@@ -6236,6 +6306,32 @@ export default function App() {
                 onClick={handleResetVoyage}
               >
                 Reset
+              </button>
+            </div>
+
+            <div className="dss-action-row" style={{ marginTop: 8 }}>
+              <button
+                type="button"
+                className="dss-btn-secondary"
+                onClick={handleExportEcdisGeoJson}
+                disabled={!routeData && !icebergs?.length && !week2Detections?.features?.length}
+                style={{
+                  flex: 1,
+                  borderColor: "rgba(34, 211, 238, 0.45)",
+                  color: "#a5f3fc",
+                }}
+                title="Download active ship route, waypoints, and detected icebergs as WGS84 GeoJSON for offline ECDIS"
+              >
+                {ecdisExportFeedback || "Export ECDIS GeoJSON"}
+              </button>
+              <button
+                type="button"
+                className="dss-btn-secondary"
+                onClick={handleExportWaypointsCsv}
+                disabled={!fcMetrics?.waypoints?.length}
+                title="Download waypoint schedule as CSV"
+              >
+                CSV
               </button>
             </div>
           </section>

@@ -4126,7 +4126,7 @@ td.neg {
 /* Top-Right ML Iceberg Drift Forecast Hazard Notification Component */
 .dss-ml-hazard-toast {
   position: absolute;
-  top: 86px;
+  top: 108px;
   right: 14px;
   z-index: 27;
   width: min(368px, calc(100% - 28px));
@@ -4144,7 +4144,7 @@ td.neg {
 }
 
 .dss-ml-hazard-toast.with-pipeline-open {
-  top: 142px;
+  top: 160px;
 }
 
 .dss-ml-hazard-toast.is-exposed {
@@ -4870,6 +4870,30 @@ td.neg {
   aspect-ratio: 1 / 1;
   cursor: crosshair;
   border-radius: 3px;
+}
+
+.w2-sweep-toggle {
+  padding: 2px 8px;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  border-radius: 3px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.w2-sweep-toggle.active {
+  border-color: rgba(34, 211, 238, 0.65);
+  background: rgba(8, 51, 68, 0.72);
+  color: #67e8f9;
+}
+
+.w2-sweep-toggle:hover {
+  border-color: #38bdf8;
+  color: #f0f9ff;
 }
 
 .w2-canvas-foot {

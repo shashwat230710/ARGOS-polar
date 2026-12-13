@@ -1,4 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
+import {
+  computeRadarSweepState,
+  computeTargetPingIntensity,
+} from "../lib/sarRadarSweep";
 
 const LABEL_STORAGE_KEY = "argos_week2_manual_labels_v1";
 
@@ -53,7 +57,10 @@ export default function Week2DetectionDrawer({
   const [runningDetect, setRunningDetect] = useState(false);
   const [jobs, setJobs] = useState([]);
   const [manualLabels, setManualLabels] = useState(loadSavedLabels);
+  const [liveRadarSweep, setLiveRadarSweep] = useState(true);
   const sarCanvasRef = useRef(null);
+  const baseLayerCanvasRef = useRef(null);
+  const targetMetaRef = useRef([]);
 
   // --- Tab 2: Evaluation State ---
   const [evalReport, setEvalReport] = useState(null);
@@ -226,16 +233,27 @@ export default function Week2DetectionDrawer({
     URL.revokeObjectURL(url);
   }
 
-  // Paint calibrated SAR clip + vectorized GeoJSON polygons + 2% windage drift cones on Canvas
+  // 1. Pre-render calibrated SAR clip + vectorized GeoJSON polygons + 2% windage drift cones
+  // onto an offscreen base canvas whenever the scene or selected feature changes (zero per-frame base64 decoding).
   useEffect(() => {
     const canvas = sarCanvasRef.current;
     if (!canvas || !detectResult?.sarPreview) return;
 
     const { width, height, pixelsBase64 } = detectResult.sarPreview;
     const scale = 3; // 384 x 384 sharp viewport
-    canvas.width = width * scale;
-    canvas.height = height * scale;
-    const ctx = canvas.getContext("2d");
+    const cw = width * scale;
+    const ch = height * scale;
+    canvas.width = cw;
+    canvas.height = ch;
+
+    let baseCanvas = baseLayerCanvasRef.current;
+    if (!baseCanvas) {
+      baseCanvas = document.createElement("canvas");
+      baseLayerCanvasRef.current = baseCanvas;
+    }
+    baseCanvas.width = cw;
+    baseCanvas.height = ch;
+    const ctx = baseCanvas.getContext("2d");
     if (!ctx) return;
 
     // Decode base64 bytes
@@ -265,14 +283,14 @@ export default function Week2DetectionDrawer({
     }
     octx.putImageData(img, 0, 0);
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(off, 0, 0, cw, ch);
 
     // Coordinate mapper: WGS84 [lon, lat] -> Canvas pixel
     const [minLon, minLat, maxLon, maxLat] = detectResult.scene.bbox;
     const lonToX = (lon) =>
-      ((lon - minLon) / Math.max(1e-6, maxLon - minLon)) * canvas.width;
+      ((lon - minLon) / Math.max(1e-6, maxLon - minLon)) * cw;
     const latToY = (lat) =>
-      ((maxLat - lat) / Math.max(1e-6, maxLat - minLat)) * canvas.height;
+      ((maxLat - lat) / Math.max(1e-6, maxLat - minLat)) * ch;
 
     // 1. Draw 2% windage danger cones first
     for (const feat of detectResult.features || []) {
@@ -311,6 +329,10 @@ export default function Week2DetectionDrawer({
     }
 
     // 2. Draw vectorized fitted-ellipse polygons colored Red / Amber / Cyan by size class
+    const centerX = cw * 0.5;
+    const centerY = ch * 0.5;
+    const nextTargetMeta = [];
+
     for (const feat of detectResult.features || []) {
       const isSel = feat.id === selectedFeatureId;
       if (feat.polygonCoords?.length >= 4) {
@@ -341,8 +363,164 @@ export default function Week2DetectionDrawer({
         ctx.lineWidth = 1.4;
         ctx.stroke();
       }
+
+      nextTargetMeta.push({
+        cx,
+        cy,
+        angleRad: Math.atan2(cy - centerY, cx - centerX),
+        colorHex: feat.colorHex || "#22d3ee",
+        isSel,
+      });
+    }
+    targetMetaRef.current = nextTargetMeta;
+
+    // Immediately paint base frame so canvas is sharp before first animation tick
+    const visCtx = canvas.getContext("2d");
+    if (visCtx) {
+      visCtx.clearRect(0, 0, cw, ch);
+      visCtx.drawImage(baseCanvas, 0, 0);
     }
   }, [detectResult, selectedFeatureId]);
+
+  // 2. Live Orbital Satellite Radar Sweep Overlay Loop (blits cached base SAR layer + composites sweep & target pings)
+  useEffect(() => {
+    const canvas = sarCanvasRef.current;
+    const baseCanvas = baseLayerCanvasRef.current;
+    if (!canvas || !baseCanvas || !detectResult?.sarPreview || tab !== "detect") {
+      return;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const cw = canvas.width;
+    const ch = canvas.height;
+    const cx = cw * 0.5;
+    const cy = ch * 0.5;
+    const maxR = Math.hypot(cx, cy);
+
+    if (!liveRadarSweep) {
+      ctx.clearRect(0, 0, cw, ch);
+      ctx.drawImage(baseCanvas, 0, 0);
+      canvas.dataset.sweepActive = "false";
+      return;
+    }
+
+    canvas.dataset.sweepActive = "true";
+    let rafId = 0;
+    const startTs = performance.now();
+
+    const drawFrame = (nowTs) => {
+      if (typeof document !== "undefined" && document.hidden) {
+        rafId = requestAnimationFrame(drawFrame);
+        return;
+      }
+
+      const elapsedMs = nowTs - startTs;
+      const sweep = computeRadarSweepState(elapsedMs, {
+        periodMs: 4200,
+        swathPeriodMs: 5600,
+        trailArcRad: (56 * Math.PI) / 180,
+      });
+      canvas.dataset.sweepBearing = String(sweep.bearingDeg);
+
+      // Blit static SAR backscatter + polygons in 1 fast call
+      ctx.clearRect(0, 0, cw, ch);
+      ctx.drawImage(baseCanvas, 0, 0);
+
+      // A. Subtle orbital range rings & azimuth crosshairs
+      ctx.save();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.16)";
+      ctx.lineWidth = 0.85;
+      for (const frac of [0.26, 0.52, 0.78]) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, maxR * frac, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.11)";
+      ctx.beginPath();
+      ctx.moveTo(cx, 0);
+      ctx.lineTo(cx, ch);
+      ctx.moveTo(0, cy);
+      ctx.lineTo(cw, cy);
+      ctx.stroke();
+
+      // B. Subtle Sentinel-1 pushbroom orbital swath scanline sweeping vertically
+      const swathY = sweep.swathProgress * ch;
+      const swathGrad = ctx.createLinearGradient(0, swathY - 28, 0, swathY);
+      swathGrad.addColorStop(0, "rgba(34, 211, 238, 0)");
+      swathGrad.addColorStop(1, "rgba(34, 211, 238, 0.13)");
+      ctx.fillStyle = swathGrad;
+      ctx.fillRect(0, swathY - 28, cw, 28);
+      ctx.strokeStyle = "rgba(103, 232, 249, 0.36)";
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(0, swathY);
+      ctx.lineTo(cw, swathY);
+      ctx.stroke();
+
+      // C. Sweeping rotational radar phosphor persistence wedge (segmented angular alpha ramp)
+      const wedgeSlices = 14;
+      const sliceArc = sweep.trailArcRad / wedgeSlices;
+      for (let i = 0; i < wedgeSlices; i++) {
+        const t = (i + 1) / wedgeSlices;
+        const a0 = sweep.angleRad - sweep.trailArcRad + i * sliceArc;
+        const a1 = a0 + sliceArc + 0.008;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, maxR, a0, a1);
+        ctx.closePath();
+        ctx.fillStyle = `rgba(34, 211, 238, ${(t * t * 0.24).toFixed(3)})`;
+        ctx.fill();
+      }
+
+      // Leading radar sweep beam arm
+      const bx = cx + Math.cos(sweep.angleRad) * maxR;
+      const by = cy + Math.sin(sweep.angleRad) * maxR;
+      const beamGrad = ctx.createLinearGradient(cx, cy, bx, by);
+      beamGrad.addColorStop(0, "rgba(103, 232, 249, 0.25)");
+      beamGrad.addColorStop(0.55, "rgba(56, 189, 248, 0.78)");
+      beamGrad.addColorStop(1, "rgba(186, 230, 253, 0.95)");
+      ctx.strokeStyle = beamGrad;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+
+      // Center orbital lock dot
+      ctx.beginPath();
+      ctx.arc(cx, cy, 2.5 + sweep.pulseWave * 1.1, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(103, 232, 249, 0.85)";
+      ctx.fill();
+
+      // D. Reactive echo ping rings illuminating detected icebergs as the sweep beam crosses them
+      const targets = targetMetaRef.current;
+      for (let i = 0; i < targets.length; i++) {
+        const tgt = targets[i];
+        const ping = computeTargetPingIntensity(sweep.angleRad, tgt.angleRad);
+        if (ping <= 0.04) continue;
+        const ringR = 5 + (1 - ping) * 14;
+        ctx.beginPath();
+        ctx.arc(tgt.cx, tgt.cy, ringR, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(103, 232, 249, ${(ping * 0.88).toFixed(3)})`;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(tgt.cx, tgt.cy, 3.2 + ping * 2.4, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(224, 242, 254, ${(ping * 0.65).toFixed(3)})`;
+        ctx.fill();
+      }
+      ctx.restore();
+
+      rafId = requestAnimationFrame(drawFrame);
+    };
+
+    rafId = requestAnimationFrame(drawFrame);
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [detectResult, selectedFeatureId, liveRadarSweep, tab]);
 
   function handleCanvasClick(evt) {
     if (!sarCanvasRef.current || !detectResult?.features?.length) return;
@@ -672,11 +850,21 @@ export default function Week2DetectionDrawer({
                     <span>
                       <i style={{ background: "#22D3EE" }} /> Small
                     </span>
+                    <button
+                      type="button"
+                      className={`w2-sweep-toggle ${liveRadarSweep ? "active" : ""}`}
+                      onClick={() => setLiveRadarSweep((s) => !s)}
+                      aria-pressed={liveRadarSweep}
+                      title="Toggle simulated live Sentinel-1 orbital radar sweep animation"
+                    >
+                      {liveRadarSweep ? "Orbital Sweep: ON" : "Orbital Sweep: Paused"}
+                    </button>
                   </div>
                 </div>
                 <div className="w2-canvas-wrap">
                   <canvas
                     ref={sarCanvasRef}
+                    data-testid="sar-detection-canvas"
                     className="w2-sar-canvas"
                     onClick={handleCanvasClick}
                     title="Click any iceberg polygon to inspect fitted ellipse and 2% drift cone"
