@@ -323,6 +323,35 @@ export default function GoogleMapsPolarView({
 
   // Gemini Maps Grounding drawer state
   const [groundingOpen, setGroundingOpen] = useState(true);
+  const gmapsShellRef = useRef<HTMLDivElement | null>(null);
+  const gmapsToolbarRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const shell = gmapsShellRef.current;
+    const toolbar = gmapsToolbarRef.current;
+    if (!shell || !toolbar) return;
+
+    const syncToolbarHeight = () => {
+      const h = Math.ceil(toolbar.offsetHeight || 42);
+      shell.style.setProperty("--gmaps-toolbar-height", `${h}px`);
+    };
+
+    syncToolbarHeight();
+    const rafId = requestAnimationFrame(syncToolbarHeight);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(syncToolbarHeight);
+      ro.observe(toolbar);
+      ro.observe(shell);
+    }
+    window.addEventListener("resize", syncToolbarHeight);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", syncToolbarHeight);
+      if (ro) ro.disconnect();
+    };
+  }, [groundingOpen, mapTypeId]);
+
   const [queryText, setQueryText] = useState(
     "Nearest polar resupply ports and ship repair yards near Cape Town Harbor for Antarctic voyages"
   );
@@ -443,9 +472,9 @@ export default function GoogleMapsPolarView({
   }
 
   return (
-    <div className="gmaps-shell" data-testid="google-maps-polar-view">
+    <div ref={gmapsShellRef} className="gmaps-shell" data-testid="google-maps-polar-view">
       {/* Top Floating Controls Bar (no backdrop-filter over map canvas) */}
-      <div className="gmaps-toolbar">
+      <div ref={gmapsToolbarRef} className="gmaps-toolbar">
         <div className="gmaps-toolbar-group" role="group" aria-label="Google Maps layer type">
           <span className="gmaps-toolbar-label">
             <Layers size={13} /> Layer

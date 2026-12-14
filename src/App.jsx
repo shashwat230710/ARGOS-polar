@@ -570,6 +570,8 @@ export default function App() {
   const [rightFocusWithin, setRightFocusWithin] = useState(false);
   const leftCloseTimerRef = useRef(null);
   const rightCloseTimerRef = useRef(null);
+  const mainStageRef = useRef(null);
+  const mapControlBarRef = useRef(null);
 
   const isLeftVisible = leftPanelOpen || leftHoverOpen || leftFocusWithin;
   const isRightVisible = rightPanelOpen || rightHoverOpen || rightFocusWithin;
@@ -672,6 +674,32 @@ export default function App() {
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [videoStudioOpen, setVideoStudioOpen] = useState(false);
   const [showQuickBar, setShowQuickBar] = useState(false);
+
+  // Dynamically measure floating top control bar height so secondary banners & drawers never overlap it
+  useEffect(() => {
+    const stageEl = mainStageRef.current;
+    const barEl = mapControlBarRef.current;
+    if (!stageEl || !barEl) return;
+
+    const syncHudOffset = () => {
+      const top = barEl.offsetTop || 10;
+      const height = barEl.offsetHeight || 40;
+      const offsetPx = Math.ceil(top + height + 8);
+      stageEl.style.setProperty("--hud-top-offset", `${offsetPx}px`);
+    };
+
+    syncHudOffset();
+    let ro = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(syncHudOffset);
+      ro.observe(barEl);
+    }
+    window.addEventListener("resize", syncHudOffset);
+    return () => {
+      window.removeEventListener("resize", syncHudOffset);
+      if (ro) ro.disconnect();
+    };
+  }, [viewMode, showLanding, showPipelineBar, showQuickBar]);
 
   useEffect(() => {
     const onQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -4807,6 +4835,7 @@ export default function App() {
 
       {/* Full-Bleed Map-First Scientific Console with Hover-to-Slide Floating Side Drawers */}
       <main
+        ref={mainStageRef}
         className={`dss-main ${isLeftVisible ? "left-visible" : ""} ${
           isRightVisible ? "right-visible" : ""
         }`}
@@ -5305,7 +5334,7 @@ export default function App() {
           </div>
 
           {/* Primary Map Control Panel: 3D Globe / 3D Sector / 2D Chart, Satellite/Terrain View, Search & Fullscreen Toggle */}
-          <div className="dss-map-control-bar">
+          <div ref={mapControlBarRef} className="dss-map-control-bar">
             {/* 1. 3D Globe / 3D Terrain / 2D Chart Toggle */}
             <div className="dss-ctrl-group" role="group" aria-label="3D Globe or 2D Map Mode">
               <button
@@ -5495,44 +5524,48 @@ export default function App() {
 
             {/* 4. Quick Camera & Fullscreen Map Controls */}
             <div className="dss-ctrl-group">
-              <button
-                type="button"
-                className="dss-ctrl-btn"
-                onClick={() => handleZoomToShip(true)}
-                title="Zoom to RV Polar Explorer"
-              >
-                Ship
-              </button>
-              <button
-                type="button"
-                className={`dss-ctrl-btn ${isShipSailing ? "active" : ""}`}
-                onClick={() => {
-                  setShipStepIdx(null);
-                  setIsShipSailing((s) => !s);
-                }}
-                title="Toggle smooth continuous ship navigation animation along optimal route"
-              >
-                {isShipSailing ? "⏸ Sailing" : "▶ Sail Ship"}
-              </button>
-              <button
-                type="button"
-                className={`dss-ctrl-btn ${showPipelineBar ? "active" : ""}`}
-                onClick={() => setShowPipelineBar((p) => !p)}
-                title="Show or hide the ML Iceberg Caution Pipeline bar"
-              >
-                {showPipelineBar ? "Hide ML Bar" : "ML Pipeline"}
-              </button>
-              {mlRouteHazardAlerts.length > 0 && (
-                <button
-                  type="button"
-                  className={`dss-ctrl-btn dss-ctrl-alert-btn ${
-                    showHazardNotification ? "active" : ""
-                  }`}
-                  onClick={() => setShowHazardNotification((h) => !h)}
-                  title="Show or hide Top-Right ML Iceberg Drift Hazard Notification"
-                >
-                  ⚠ ML Alert ({mlRouteHazardAlerts[0].ml_hazard_prob_pct}%)
-                </button>
+              {viewMode !== "gmaps" && (
+                <>
+                  <button
+                    type="button"
+                    className="dss-ctrl-btn"
+                    onClick={() => handleZoomToShip(true)}
+                    title="Zoom to RV Polar Explorer"
+                  >
+                    Ship
+                  </button>
+                  <button
+                    type="button"
+                    className={`dss-ctrl-btn ${isShipSailing ? "active" : ""}`}
+                    onClick={() => {
+                      setShipStepIdx(null);
+                      setIsShipSailing((s) => !s);
+                    }}
+                    title="Toggle smooth continuous ship navigation animation along optimal route"
+                  >
+                    {isShipSailing ? "⏸ Sailing" : "▶ Sail Ship"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`dss-ctrl-btn ${showPipelineBar ? "active" : ""}`}
+                    onClick={() => setShowPipelineBar((p) => !p)}
+                    title="Show or hide the ML Iceberg Caution Pipeline bar"
+                  >
+                    {showPipelineBar ? "Hide ML Bar" : "ML Pipeline"}
+                  </button>
+                  {mlRouteHazardAlerts.length > 0 && (
+                    <button
+                      type="button"
+                      className={`dss-ctrl-btn dss-ctrl-alert-btn ${
+                        showHazardNotification ? "active" : ""
+                      }`}
+                      onClick={() => setShowHazardNotification((h) => !h)}
+                      title="Show or hide Top-Right ML Iceberg Drift Hazard Notification"
+                    >
+                      ⚠ ML Alert ({mlRouteHazardAlerts[0].ml_hazard_prob_pct}%)
+                    </button>
+                  )}
+                </>
               )}
               <button
                 type="button"
@@ -5544,14 +5577,16 @@ export default function App() {
               >
                 {ecdisExportFeedback ? "✓ ECDIS" : "ECDIS"}
               </button>
-              <button
-                type="button"
-                className={`dss-ctrl-btn ${showMapLegend ? "active" : ""}`}
-                onClick={() => setShowMapLegend(!showMapLegend)}
-                title="Toggle Map Legend"
-              >
-                Legend
-              </button>
+              {viewMode !== "gmaps" && (
+                <button
+                  type="button"
+                  className={`dss-ctrl-btn ${showMapLegend ? "active" : ""}`}
+                  onClick={() => setShowMapLegend(!showMapLegend)}
+                  title="Toggle Map Legend"
+                >
+                  Legend
+                </button>
+              )}
               <button
                 type="button"
                 className={`dss-ctrl-btn ${
