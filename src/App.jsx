@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useMemo } from "react";
+import React, { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import "ol/ol.css";
 import Map from "ol/Map";
 import View from "ol/View";
@@ -558,18 +558,111 @@ export default function App() {
   const [autoFollowShip, setAutoFollowShip] = useState(false);
   const [showShipBridge, setShowShipBridge] = useState(false);
   const [showPipelineBar, setShowPipelineBar] = useState(false);
-  const [showHazardNotification, setShowHazardNotification] = useState(
-    () => (typeof window !== "undefined" ? window.innerWidth > 768 : true)
-  );
+  const [showHazardNotification, setShowHazardNotification] = useState(false);
   const [activeHazardIdx, setActiveHazardIdx] = useState(0);
 
-  // Collapsible Left & Right Side Panels + Interactive Landing Page state
-  const [leftPanelOpen, setLeftPanelOpen] = useState(
-    () => (typeof window !== "undefined" ? window.innerWidth > 768 : true)
-  );
-  const [rightPanelOpen, setRightPanelOpen] = useState(
-    () => (typeof window !== "undefined" ? window.innerWidth > 768 : true)
-  );
+  // Full-Bleed Map-First Floating Side Drawers (Hidden by default; hover edge to slide over map, click Pin to lock)
+  const [leftPanelOpen, setLeftPanelOpen] = useState(false);
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [leftHoverOpen, setLeftHoverOpen] = useState(false);
+  const [rightHoverOpen, setRightHoverOpen] = useState(false);
+  const [leftFocusWithin, setLeftFocusWithin] = useState(false);
+  const [rightFocusWithin, setRightFocusWithin] = useState(false);
+  const leftCloseTimerRef = useRef(null);
+  const rightCloseTimerRef = useRef(null);
+
+  const isLeftVisible = leftPanelOpen || leftHoverOpen || leftFocusWithin;
+  const isRightVisible = rightPanelOpen || rightHoverOpen || rightFocusWithin;
+
+  const openLeftHover = useCallback(() => {
+    if (leftCloseTimerRef.current) {
+      clearTimeout(leftCloseTimerRef.current);
+      leftCloseTimerRef.current = null;
+    }
+    setLeftHoverOpen(true);
+  }, []);
+
+  const scheduleCloseLeftHover = useCallback(() => {
+    if (leftCloseTimerRef.current) clearTimeout(leftCloseTimerRef.current);
+    leftCloseTimerRef.current = setTimeout(() => {
+      setLeftHoverOpen(false);
+      leftCloseTimerRef.current = null;
+    }, 240);
+  }, []);
+
+  const closeLeftDrawer = useCallback(() => {
+    if (leftCloseTimerRef.current) {
+      clearTimeout(leftCloseTimerRef.current);
+      leftCloseTimerRef.current = null;
+    }
+    setLeftPanelOpen(false);
+    setLeftHoverOpen(false);
+    setLeftFocusWithin(false);
+  }, []);
+
+  const toggleLeftPin = useCallback(() => {
+    setLeftPanelOpen((prev) => {
+      const next = !prev;
+      if (!next) {
+        setLeftHoverOpen(false);
+        setLeftFocusWithin(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const openRightHover = useCallback(() => {
+    if (rightCloseTimerRef.current) {
+      clearTimeout(rightCloseTimerRef.current);
+      rightCloseTimerRef.current = null;
+    }
+    setRightHoverOpen(true);
+  }, []);
+
+  const scheduleCloseRightHover = useCallback(() => {
+    if (rightCloseTimerRef.current) clearTimeout(rightCloseTimerRef.current);
+    rightCloseTimerRef.current = setTimeout(() => {
+      setRightHoverOpen(false);
+      rightCloseTimerRef.current = null;
+    }, 240);
+  }, []);
+
+  const closeRightDrawer = useCallback(() => {
+    if (rightCloseTimerRef.current) {
+      clearTimeout(rightCloseTimerRef.current);
+      rightCloseTimerRef.current = null;
+    }
+    setRightPanelOpen(false);
+    setRightHoverOpen(false);
+    setRightFocusWithin(false);
+  }, []);
+
+  const toggleRightPin = useCallback(() => {
+    setRightPanelOpen((prev) => {
+      const next = !prev;
+      if (!next) {
+        setRightHoverOpen(false);
+        setRightFocusWithin(false);
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onEscDrawers = (ev) => {
+      if (ev.key === "Escape") {
+        closeLeftDrawer();
+        closeRightDrawer();
+      }
+    };
+    window.addEventListener("keydown", onEscDrawers);
+    return () => {
+      window.removeEventListener("keydown", onEscDrawers);
+      if (leftCloseTimerRef.current) clearTimeout(leftCloseTimerRef.current);
+      if (rightCloseTimerRef.current) clearTimeout(rightCloseTimerRef.current);
+    };
+  }, [closeLeftDrawer, closeRightDrawer]);
+
   const [showLanding, setShowLanding] = useState(true);
   const activeShipPulseRef = useRef({ idx: 0, telemetry: null });
 
@@ -578,7 +671,7 @@ export default function App() {
   const [globeMode, setGlobeMode] = useState(true); // Interactive 3D Polar Globe enabled by default
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [videoStudioOpen, setVideoStudioOpen] = useState(false);
-  const [showQuickBar, setShowQuickBar] = useState(true);
+  const [showQuickBar, setShowQuickBar] = useState(false);
 
   useEffect(() => {
     const onQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -4712,29 +4805,81 @@ export default function App() {
         </div>
       )}
 
-      {/* Main 3-Column Split Scientific Console with Collapsible Left & Right Panels */}
+      {/* Full-Bleed Map-First Scientific Console with Hover-to-Slide Floating Side Drawers */}
       <main
-        className={`dss-main ${!leftPanelOpen ? "left-collapsed" : ""} ${
-          !rightPanelOpen ? "right-collapsed" : ""
+        className={`dss-main ${isLeftVisible ? "left-visible" : ""} ${
+          isRightVisible ? "right-visible" : ""
         }`}
       >
-        {/* Left Control & Parameter Column */}
+        {/* Mobile Tap-Outside Scrim when a floating drawer is open */}
+        {(leftPanelOpen || rightPanelOpen) && (
+          <div
+            className="dss-drawer-mobile-scrim"
+            onClick={() => {
+              closeLeftDrawer();
+              closeRightDrawer();
+            }}
+            aria-hidden="true"
+          />
+        )}
+
+        {/* Left Floating Control & Map Layers Drawer (Hover edge to slide over map) */}
         <aside
           className={`dss-sidebar dss-left ${
-            !leftPanelOpen ? "is-collapsed" : ""
-          }`}
-          aria-hidden={!leftPanelOpen}
+            isLeftVisible ? "is-visible" : "is-hidden"
+          } ${leftPanelOpen ? "is-pinned" : ""}`}
+          aria-hidden={!isLeftVisible}
+          data-testid="drawer-left"
+          onPointerEnter={(e) => {
+            if (e.pointerType === "mouse") openLeftHover();
+          }}
+          onPointerLeave={(e) => {
+            if (e.pointerType === "mouse") scheduleCloseLeftHover();
+          }}
+          onFocusCapture={() => setLeftFocusWithin(true)}
+          onBlurCapture={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) {
+              setLeftFocusWithin(false);
+            }
+          }}
         >
           <div className="dss-sidebar-top">
-            <span>Map Layers</span>
-            <button
-              type="button"
-              className="dss-hide-panel-btn"
-              onClick={() => setLeftPanelOpen(false)}
-              title="Hide left panel to expand map"
-            >
-              ‹ Hide Panel
-            </button>
+            <div className="dss-sidebar-title-group">
+              <span className="dss-sidebar-accent-dot" />
+              <span>Map Layers</span>
+              <span
+                className={`dss-drawer-mode-badge ${
+                  leftPanelOpen ? "pinned" : "hover"
+                }`}
+              >
+                {leftPanelOpen ? "Pinned" : "Hover"}
+              </span>
+            </div>
+            <div className="dss-sidebar-top-actions">
+              <button
+                type="button"
+                className={`dss-pin-panel-btn ${leftPanelOpen ? "active" : ""}`}
+                onClick={toggleLeftPin}
+                data-testid="pin-left-panel"
+                title={
+                  leftPanelOpen
+                    ? "Unpin drawer so it auto-hides when mouse leaves"
+                    : "Pin drawer open while working on the map"
+                }
+              >
+                {leftPanelOpen ? "Unpin" : "Pin"}
+              </button>
+              <button
+                type="button"
+                className="dss-close-panel-btn"
+                onClick={closeLeftDrawer}
+                data-testid="close-left-panel"
+                aria-label="Close Map Layers drawer"
+                title="Close drawer (Esc)"
+              >
+                ✕
+              </button>
+            </div>
           </div>
 
           <section className="dss-panel">
@@ -5103,47 +5248,61 @@ export default function App() {
           </section>
         </aside>
 
-        {/* Center Polar Map Viewport (3D Interactive Polar Globe / Terrain + 2D Chart) */}
+        {/* Full-Bleed Polar Map Viewport (3D Interactive Polar Globe / Terrain + 2D Chart + Google Maps) */}
         <section className="dss-map-wrap">
-          {/* Left Side Panel Hide/Show Handle */}
-          <button
-            type="button"
-            className={`dss-side-handle dss-side-handle-left ${
-              !leftPanelOpen ? "collapsed" : ""
+          {/* Left Hover-to-Slide Edge Dock Rail */}
+          <div
+            className={`dss-edge-rail dss-edge-rail-left ${
+              isLeftVisible ? "is-drawer-open" : ""
             }`}
-            onClick={() => setLeftPanelOpen(!leftPanelOpen)}
-            aria-label={leftPanelOpen ? "Hide left panel" : "Show left panel"}
-            title={leftPanelOpen ? "Hide left panel" : "Show left panel"}
+            data-testid="edge-rail-left"
+            onPointerEnter={(e) => {
+              if (e.pointerType === "mouse") openLeftHover();
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType === "mouse") scheduleCloseLeftHover();
+            }}
           >
-            <span className="dss-handle-chevron">
-              {leftPanelOpen ? "‹" : "›"}
-            </span>
-            <span className="dss-handle-text">
-              {leftPanelOpen ? "Hide" : "Layers"}
-            </span>
-          </button>
+            <div className="dss-edge-glow" aria-hidden="true" />
+            <button
+              type="button"
+              className="dss-edge-tab"
+              onClick={toggleLeftPin}
+              data-testid="edge-tab-left"
+              aria-label={isLeftVisible ? "Hide Map Layers drawer" : "Open Map Layers drawer"}
+              title="Hover to slide Map Layers over map · Click to pin"
+            >
+              <span className="dss-edge-tab-label">Layers</span>
+              <span className="dss-edge-chevron" aria-hidden="true">›</span>
+            </button>
+          </div>
 
-          {/* Right Side Panel Hide/Show Handle */}
-          <button
-            type="button"
-            className={`dss-side-handle dss-side-handle-right ${
-              !rightPanelOpen ? "collapsed" : ""
+          {/* Right Hover-to-Slide Edge Dock Rail */}
+          <div
+            className={`dss-edge-rail dss-edge-rail-right ${
+              isRightVisible ? "is-drawer-open" : ""
             }`}
-            onClick={() => setRightPanelOpen(!rightPanelOpen)}
-            aria-label={rightPanelOpen ? "Hide right panel" : "Show right panel"}
-            title={
-              rightPanelOpen
-                ? "Hide right panel"
-                : "Show right panel"
-            }
+            data-testid="edge-rail-right"
+            onPointerEnter={(e) => {
+              if (e.pointerType === "mouse") openRightHover();
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType === "mouse") scheduleCloseRightHover();
+            }}
           >
-            <span className="dss-handle-text">
-              {rightPanelOpen ? "Hide" : "Route"}
-            </span>
-            <span className="dss-handle-chevron">
-              {rightPanelOpen ? "›" : "‹"}
-            </span>
-          </button>
+            <div className="dss-edge-glow" aria-hidden="true" />
+            <button
+              type="button"
+              className="dss-edge-tab"
+              onClick={toggleRightPin}
+              data-testid="edge-tab-right"
+              aria-label={isRightVisible ? "Hide Route Planner drawer" : "Open Route Planner drawer"}
+              title="Hover to slide Route Planner over map · Click to pin"
+            >
+              <span className="dss-edge-chevron" aria-hidden="true">‹</span>
+              <span className="dss-edge-tab-label">Route</span>
+            </button>
+          </div>
 
           {/* Primary Map Control Panel: 3D Globe / 3D Sector / 2D Chart, Satellite/Terrain View, Search & Fullscreen Toggle */}
           <div className="dss-map-control-bar">
@@ -5396,22 +5555,21 @@ export default function App() {
               <button
                 type="button"
                 className={`dss-ctrl-btn ${
-                  !leftPanelOpen && !rightPanelOpen ? "active" : ""
+                  leftPanelOpen || rightPanelOpen ? "active" : ""
                 }`}
+                data-testid="toggle-pin-panels"
                 onClick={() => {
                   if (leftPanelOpen || rightPanelOpen) {
-                    setLeftPanelOpen(false);
-                    setRightPanelOpen(false);
+                    closeLeftDrawer();
+                    closeRightDrawer();
                   } else {
                     setLeftPanelOpen(true);
                     setRightPanelOpen(true);
                   }
                 }}
-                title="Hide or restore both side panels for fullscreen map view"
+                title="Pin or hide both floating side drawers (hover screen edges anytime for live slide-over)"
               >
-                {!leftPanelOpen && !rightPanelOpen
-                  ? "Show Panels"
-                  : "Fullscreen"}
+                {leftPanelOpen || rightPanelOpen ? "Hide Panels" : "Pin Panels"}
               </button>
             </div>
           </div>
@@ -6224,23 +6382,63 @@ export default function App() {
           )}
         </section>
 
-        {/* Right Telemetry & Routing Evaluation Column */}
+        {/* Right Floating Telemetry & Route Planner Drawer (Hover edge to slide over map) */}
         <aside
           className={`dss-sidebar dss-right ${
-            !rightPanelOpen ? "is-collapsed" : ""
-          }`}
-          aria-hidden={!rightPanelOpen}
+            isRightVisible ? "is-visible" : "is-hidden"
+          } ${rightPanelOpen ? "is-pinned" : ""}`}
+          aria-hidden={!isRightVisible}
+          data-testid="drawer-right"
+          onPointerEnter={(e) => {
+            if (e.pointerType === "mouse") openRightHover();
+          }}
+          onPointerLeave={(e) => {
+            if (e.pointerType === "mouse") scheduleCloseRightHover();
+          }}
+          onFocusCapture={() => setRightFocusWithin(true)}
+          onBlurCapture={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) {
+              setRightFocusWithin(false);
+            }
+          }}
         >
           <div className="dss-sidebar-top">
-            <span>Route Planner</span>
-            <button
-              type="button"
-              className="dss-hide-panel-btn"
-              onClick={() => setRightPanelOpen(false)}
-              title="Hide right panel to expand map"
-            >
-              Hide Panel ›
-            </button>
+            <div className="dss-sidebar-title-group">
+              <span className="dss-sidebar-accent-dot" />
+              <span>Route Planner</span>
+              <span
+                className={`dss-drawer-mode-badge ${
+                  rightPanelOpen ? "pinned" : "hover"
+                }`}
+              >
+                {rightPanelOpen ? "Pinned" : "Hover"}
+              </span>
+            </div>
+            <div className="dss-sidebar-top-actions">
+              <button
+                type="button"
+                className={`dss-pin-panel-btn ${rightPanelOpen ? "active" : ""}`}
+                onClick={toggleRightPin}
+                data-testid="pin-right-panel"
+                title={
+                  rightPanelOpen
+                    ? "Unpin drawer so it auto-hides when mouse leaves"
+                    : "Pin drawer open while working on the map"
+                }
+              >
+                {rightPanelOpen ? "Unpin" : "Pin"}
+              </button>
+              <button
+                type="button"
+                className="dss-close-panel-btn"
+                onClick={closeRightDrawer}
+                data-testid="close-right-panel"
+                aria-label="Close Route Planner drawer"
+                title="Close drawer (Esc)"
+              >
+                ✕
+              </button>
+            </div>
           </div>
 
           <section className="dss-panel">

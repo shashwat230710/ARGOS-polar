@@ -97,7 +97,7 @@ const Map3DView = forwardRef(function Map3DView(
   const [hoverTooltip, setHoverTooltip] = useState(null);
   const [gibsStatus, setGibsStatus] = useState("ready");
   const [labelVersion, setLabelVersion] = useState(0);
-  const [hudCollapsed, setHudCollapsed] = useState(false);
+  const [hudCollapsed, setHudCollapsed] = useState(true);
 
   useEffect(() => {
     const onKeyDown = (e) => {

@@ -7,3 +7,5 @@ coverage/
 .env*
 !.env.example
 .argos-data/
+.gmp_cache/
+.playwright-cli/

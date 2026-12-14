@@ -376,7 +376,7 @@ async function probeEndpoint(url: string, timeoutMs = 2200): Promise<{ ok: boole
   }
 }
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
 
@@ -1739,7 +1739,9 @@ async function startServer() {
   // =========================================================================
   // WEEKS 8 & 9: ROUTING v2 + PRODUCT LAYER (JWT, VOYAGES, ALERTS, PDF, OPS)
   // =========================================================================
-  const dataDir = path.resolve(__dirname, '.argos-data');
+  const dataDir = process.env.VERCEL
+    ? path.join('/tmp', 'argos-data')
+    : path.resolve(__dirname, '.argos-data');
   const storeFilePath = path.resolve(dataDir, 'store.json');
 
   interface PersistedProductStore {
@@ -3077,6 +3079,12 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+
   // Mount Vite middleware in development or static dist in production
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -3098,7 +3106,9 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start ARGOS server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start ARGOS server:', err);
+    process.exit(1);
+  });
+}
